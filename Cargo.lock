@@ -2652,11 +2652,13 @@ dependencies = [
  "native-tls",
  "opus-rs",
  "rcgen 0.14.10",
+ "ring",
  "rsipstack",
  "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sip-tapi-wincred",
  "sip-tapi-winpipe",
  "tempfile",
  "tokio",
@@ -2666,6 +2668,14 @@ dependencies = [
  "url",
  "webpki-roots 1.0.12",
  "webrtc",
+ "zeroize",
+]
+
+[[package]]
+name = "sip-tapi-wincred"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

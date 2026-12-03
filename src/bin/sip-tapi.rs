@@ -15,20 +15,33 @@ use sip_tapi_rs::sip::SipClient;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+#[path = "sip-tapi/credentials.rs"]
+mod credentials;
+
 #[derive(Parser)]
 #[command(version, about = "SIP/WSS softphone with Windows TAPI control")]
 struct Cli {
-    #[arg(short, long, default_value = "config.local.json")]
-    config: PathBuf,
+    /// Path to the SIP configuration. Windows can also use the configured user profile.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
     /// Place one direct SIP call as a guest using the configured WSS endpoint.
     #[arg(long, value_name = "SIP_URI")]
     guest: Option<String>,
+    /// Read a UTF-8 SIP password from redirected stdin and save it for this profile.
+    #[cfg(windows)]
+    #[arg(long, conflicts_with = "guest")]
+    store_credential: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = Config::read(&cli.config)?;
+    let path = cli.config.unwrap_or_else(credentials::default_config_path);
+    let config = Config::read(&path)?;
+    #[cfg(windows)]
+    if cli.store_credential {
+        return credentials::store(&config.sip);
+    }
     let (events, _) = broadcast::channel(32);
     let (commands, addressed) = mpsc::channel(16);
     if let Some(destination) = cli.guest {
@@ -37,7 +50,7 @@ async fn main() -> Result<()> {
             .await;
     }
 
-    let password = std::env::var("SIP_PASSWORD").context("set SIP_PASSWORD")?;
+    let password = credentials::password(&config.sip)?;
     let client = SipClient::connect(&config.sip, password, true).await?;
     if let Err(error) = cti::spawn(commands, events.clone()) {
         client.close().await?;

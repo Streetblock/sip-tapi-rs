@@ -36,7 +36,10 @@ webrtc = "0.17.3"
 webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
+ring = "0.17"
+sip-tapi-wincred = { path = "wincred" }
 sip-tapi-winpipe = { path = "winpipe" }
+zeroize = "1"
 
 [dev-dependencies]
 rcgen = "0.14"

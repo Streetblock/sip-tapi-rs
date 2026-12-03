@@ -56,6 +56,25 @@ In diesem Modus verbindet sich der Client ohne SIP-Anmeldung mit der konfigurier
 
 ## Unter Windows
 
+Für die Einrichtung auf einem Windows-x64-Rechner gehören `Setup-SipTapi.ps1`, `sip-tapi.exe`, `tapi-probe.exe` und `StreetblockSipTapi.tsp` in denselben Ordner. Öffne dort als der Benutzer, der später telefoniert, eine normale PowerShell und starte den Einrichter.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup-SipTapi.ps1
+```
+
+Der Einrichter fordert Admin-Rechte für die Registrierung des TAPI-Providers an. Die Sipgate-Daten fragt er im Benutzerkonto ab. Die Konfiguration liegt unter `%LOCALAPPDATA%\Streetblock\SipTapi\config.local.json`. Der Client speichert das SIP-Passwort als generischen Eintrag in der Windows-Anmeldeinformationsverwaltung und lädt es beim Start. Eine explizit gesetzte Umgebungsvariable `SIP_PASSWORD` hat Vorrang. [Windows-Anmeldeinformationen](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew)
+
+Starte den Client über **Streetblock SIP** im Startmenü. Führe für den Start bei der Windows-Anmeldung den Einrichter mit `-Autostart` aus. Beende bei einem Update zuerst einen bereits laufenden `sip-tapi`-Client. Das SIP-Passwort änderst du durch erneutes Ausführen des Einrichters.
+
+Für einen ersten ausgehenden TAPI-Test starte den Client und führe in einer zweiten PowerShell Folgendes aus.
+
+```powershell
+& "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe" list
+& "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe" dial 10005
+```
+
+### Build und manuelle Einrichtung
+
 Baue den Client mit Rust für `x86_64-pc-windows-msvc` und den Provider mit CMake, Visual Studio Build Tools und Windows SDK. Client, Provider und Cobra laufen beim Pilotversuch in derselben Windows-Installation.
 
 ```powershell
@@ -63,6 +82,8 @@ cargo build --locked --target x86_64-pc-windows-msvc --features headset --bin si
 cmake -S windows -B build/tapi -A x64
 cmake --build build/tapi --config Release
 ```
+
+Für ein Einrichtungs-Paket kopiere `windows/Setup-SipTapi.ps1`, `target/x86_64-pc-windows-msvc/debug/sip-tapi.exe` und die beiden TAPI-Dateien aus `build/tapi/Release` in einen gemeinsamen Ordner.
 
 Führe in einer administrativen PowerShell aus dem Repository die Installation aus. Notiere die vom Werkzeug ausgegebene Provider-ID für die Deinstallation.
 
