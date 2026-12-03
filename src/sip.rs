@@ -1,0 +1,880 @@
+use std::io::BufReader;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use rsipstack::dialog::authenticate::Credential;
+use rsipstack::dialog::dialog::{DialogState, DialogStateReceiver};
+use rsipstack::dialog::dialog_layer::DialogLayer;
+use rsipstack::dialog::invitation::{DialogGuard, InviteAsyncResult, InviteOption};
+use rsipstack::dialog::invite_dialog::InviteDialog;
+use rsipstack::dialog::registration::Registration;
+use rsipstack::sip::prelude::{HeadersExt, ToTypedHeader};
+use rsipstack::sip::{
+    Header, Method, Param, Scheme, SipMessage, StatusCode, Transport, Uri, typed,
+};
+use rsipstack::transaction::endpoint::EndpointBuilder;
+use rsipstack::transaction::make_tag;
+use rsipstack::transaction::transaction::Transaction;
+use rsipstack::transport::channel::ChannelConnection;
+use rsipstack::transport::{SipAddr, SipConnection, TransportEvent, TransportLayer};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, interval_at, sleep, timeout};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::SipConfig;
+use crate::media::Media;
+
+const REGISTER_EXPIRY: u32 = 600;
+const SIP_TIMEOUT: Duration = Duration::from_secs(15);
+const SDP_CONTENT_TYPE: &str = "application/sdp";
+
+type SipSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub struct SipClient {
+    dialogs: Arc<DialogLayer>,
+    address: Uri,
+    contact: Uri,
+    account: Option<RegisteredAccount>,
+    pending: mpsc::Receiver<IncomingCall>,
+    call_slot: Arc<Semaphore>,
+    stop: CancellationToken,
+}
+
+struct RegisteredAccount {
+    registrar: Uri,
+    credential: Credential,
+    registration: Arc<Mutex<Registration>>,
+    refresh_stop: CancellationToken,
+}
+
+struct IncomingCall {
+    transaction: Transaction,
+    permit: OwnedSemaphorePermit,
+}
+
+pub struct OfferedCall {
+    caller: String,
+    offer: String,
+    pending: Option<IncomingDialog>,
+}
+
+struct IncomingDialog {
+    dialog: InviteDialog,
+    states: DialogStateReceiver,
+    stop: CancellationToken,
+    guard: DialogGuard,
+    permit: OwnedSemaphorePermit,
+}
+
+struct OutgoingDialog {
+    dialog: InviteDialog,
+    dialogs: Arc<DialogLayer>,
+    task: Option<JoinHandle<InviteAsyncResult>>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+pub struct Call {
+    pub media: Media,
+    dialog: InviteDialog,
+    states: DialogStateReceiver,
+    stop: CancellationToken,
+    guard: Option<DialogGuard>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl SipClient {
+    pub async fn connect(
+        config: &SipConfig,
+        password: String,
+        receive_calls: bool,
+    ) -> Result<Self> {
+        ensure!(!password.is_empty(), "SIP_PASSWORD is empty");
+        Self::open(config, Some(password), receive_calls).await
+    }
+
+    /// Open a WSS flow for outbound calls on a service that accepts guest calls.
+    pub async fn connect_guest(config: &SipConfig) -> Result<Self> {
+        Self::open(config, None, false).await
+    }
+
+    async fn open(
+        config: &SipConfig,
+        password: Option<String>,
+        receive_calls: bool,
+    ) -> Result<Self> {
+        let address = if password.is_some() {
+            parse_uri(&config.address, "sip.address")?
+        } else {
+            Uri::try_from(format!("sip:anonymous.{}@anonymous.invalid", make_tag()))?
+        };
+        let identity = address
+            .auth
+            .as_ref()
+            .context("sip.address needs a username")?;
+        let account = if let Some(password) = password {
+            let mut registrar = match config.registrar.as_deref() {
+                Some(uri) => parse_uri(uri, "sip.registrar")?,
+                None => address.clone(),
+            };
+            ensure!(
+                config.registrar.is_none() || registrar.auth.is_none(),
+                "sip.registrar needs a host URI"
+            );
+            registrar.auth = None;
+            let credential = Credential {
+                username: identity.user.clone(),
+                password,
+                realm: None,
+                auth_username: config.auth_user.clone(),
+            };
+            Some((registrar, credential))
+        } else {
+            None
+        };
+        let mut contact = Uri::try_from(format!("sip:{}.invalid", make_tag()))?;
+        contact.auth = Some(identity.clone());
+        contact.params.push(Param::Transport(Transport::Ws));
+
+        let socket = connect_wss(config).await?;
+        let local_addr = match socket.get_ref() {
+            MaybeTlsStream::Rustls(tls) => tls.get_ref().0.local_addr()?,
+            MaybeTlsStream::NativeTls(tls) => tls.get_ref().get_ref().get_ref().local_addr()?,
+            _ => bail!("expected a TLS WebSocket"),
+        };
+        let flow = SipAddr {
+            r#type: Some(Transport::Wss),
+            addr: local_addr.into(),
+        };
+        let stop = CancellationToken::new();
+        let startup = stop.clone().drop_guard();
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let (outgoing_tx, outgoing_rx) = mpsc::channel(64);
+        let connection = SipConnection::from(
+            ChannelConnection::create_connection_bounded(
+                incoming_rx,
+                outgoing_tx,
+                flow.clone(),
+                Some(stop.child_token()),
+            )
+            .await?,
+        );
+        let mut transport = TransportLayer::new(stop.clone());
+        // All SIP requests stay on the WSS flow, including
+        // requests with a different domain or a Route/Contact received from the peer.
+        transport.outbound = Some(flow.clone());
+        transport.add_connection(connection.clone());
+        let endpoint = EndpointBuilder::new()
+            .with_user_agent("sip-voice-rs")
+            .with_cancel_token(stop.clone())
+            .with_transport_layer(transport)
+            .build();
+        let mut transactions = endpoint.incoming_transactions()?;
+        let dialogs = Arc::new(DialogLayer::new(endpoint.inner.clone()));
+        let call_slot = Arc::new(Semaphore::new(1));
+        let (pending_tx, pending) = mpsc::channel(1);
+
+        tokio::spawn(async move { endpoint.serve().await });
+        let ws_stop = stop.clone();
+        tokio::spawn(async move {
+            let _close_flow = ws_stop.clone().drop_guard();
+            let _ = serve_wss(socket, &ws_stop, connection, flow, incoming_tx, outgoing_rx).await;
+        });
+        let dispatch_stop = stop.clone();
+        let dispatch_dialogs = Arc::clone(&dialogs);
+        let dispatch_slot = Arc::clone(&call_slot);
+        tokio::spawn(async move {
+            loop {
+                let mut tx = tokio::select! {
+                    () = dispatch_stop.cancelled() => return,
+                    tx = transactions.recv() => match tx {
+                        Some(tx) => tx,
+                        None => return,
+                    },
+                };
+                if let Some(mut dialog) = dispatch_dialogs.match_dialog(&tx) {
+                    match tx.original.method {
+                        Method::Bye | Method::Ack | Method::Cancel => {
+                            let _ = dialog.handle(&mut tx).await;
+                        }
+                        Method::Invite | Method::Update => {
+                            let _ = tx.reply(StatusCode::NotAcceptableHere).await;
+                        }
+                        Method::Options => {
+                            let _ = tx.reply(StatusCode::OK).await;
+                        }
+                        _ => {
+                            let _ = tx.reply(StatusCode::MethodNotAllowed).await;
+                        }
+                    }
+                } else if tx.original.method == Method::Invite && receive_calls {
+                    match Arc::clone(&dispatch_slot).try_acquire_owned() {
+                        Ok(permit) => {
+                            if let Err(error) = pending_tx.try_send(IncomingCall {
+                                transaction: tx,
+                                permit,
+                            }) {
+                                let mut call = error.into_inner();
+                                let _ = call.transaction.reply(StatusCode::BusyHere).await;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.reply(StatusCode::BusyHere).await;
+                        }
+                    }
+                } else {
+                    let status = match tx.original.method {
+                        Method::Ack => continue,
+                        Method::Invite => StatusCode::TemporarilyUnavailable,
+                        Method::Bye | Method::Cancel => StatusCode::CallTransactionDoesNotExist,
+                        Method::Options => StatusCode::OK,
+                        _ => StatusCode::MethodNotAllowed,
+                    };
+                    let _ = tx.reply(status).await;
+                }
+            }
+        });
+
+        let account = if let Some((registrar, credential)) = account {
+            let mut registration =
+                Registration::new(dialogs.endpoint.clone(), Some(credential.clone()));
+            registration.contact = Some(contact.clone().into());
+            registration.extra_headers.extend([
+                typed::From {
+                    uri: address.clone(),
+                    display_name: None,
+                    params: vec![],
+                }
+                .with_tag(make_tag())
+                .into(),
+                typed::To {
+                    uri: address.clone(),
+                    display_name: None,
+                    params: vec![],
+                }
+                .into(),
+            ]);
+            tokio::select! {
+                () = stop.cancelled() => bail!("the WSS connection closed during registration"),
+                result = register(&mut registration, &registrar, REGISTER_EXPIRY) => result?,
+            }
+            let registration = Arc::new(Mutex::new(registration));
+            let refresh_stop = stop.child_token();
+            tokio::spawn(refresh_registration(
+                Arc::clone(&registration),
+                registrar.clone(),
+                stop.clone(),
+                refresh_stop.clone(),
+            ));
+            Some(RegisteredAccount {
+                registrar,
+                credential,
+                registration,
+                refresh_stop,
+            })
+        } else {
+            None
+        };
+        startup.disarm();
+        Ok(Self {
+            dialogs,
+            address,
+            contact,
+            account,
+            pending,
+            call_slot,
+            stop,
+        })
+    }
+
+    pub async fn dial(&self, destination: &str, media: Media) -> Result<Call> {
+        self.dial_with_ringback(destination, media, || {}).await
+    }
+
+    /// Reports the first SIP 180 Ringing or 183 Session Progress response.
+    /// Dropping the future cancels the INVITE or hangs up an accepted call.
+    pub async fn dial_with_ringback(
+        &self,
+        destination: &str,
+        media: Media,
+        ringback: impl FnOnce(),
+    ) -> Result<Call> {
+        let permit = Arc::clone(&self.call_slot)
+            .try_acquire_owned()
+            .context("a call is already active")?;
+        let callee = parse_uri(destination, "destination")?;
+        let sdp = media.offer().await?;
+        let (credential, route_set) = match &self.account {
+            Some(account) => (
+                Some(account.credential.clone()),
+                account.registration.lock().await.preloaded_route_set(),
+            ),
+            None => (None, Vec::new()),
+        };
+        let (sender, mut states) = self.dialogs.new_dialog_state_channel();
+        let (dialog, task) = self.dialogs.do_invite_async(
+            InviteOption {
+                caller: self.address.clone(),
+                callee,
+                contact: self.contact.clone(),
+                credential,
+                content_type: Some(SDP_CONTENT_TYPE.into()),
+                offer: Some(sdp.into_bytes()),
+                route_set,
+                ..Default::default()
+            },
+            sender,
+        )?;
+        let mut outgoing = OutgoingDialog {
+            dialog,
+            dialogs: Arc::clone(&self.dialogs),
+            task: Some(task),
+            permit: Some(permit),
+        };
+        let result = {
+            let task = outgoing.task.as_mut().context("missing SIP INVITE task")?;
+            let mut deadline = std::pin::pin!(sleep(Duration::from_secs(75)));
+            let mut ringback = Some(ringback);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = self.stop.cancelled() => bail!("the WSS connection closed during the INVITE"),
+                    () = &mut deadline => bail!("INVITE timed out"),
+                    state = states.recv(), if ringback.is_some() => {
+                        match state {
+                            Some(DialogState::Early(_, response)) if matches!(
+                                response.status_code, StatusCode::Ringing | StatusCode::SessionProgress
+                            ) => {
+                                if let Some(report) = ringback.take() {
+                                    report();
+                                }
+                            }
+                            None => ringback = None,
+                            _ => {}
+                        }
+                    }
+                    result = &mut *task => break result,
+                }
+            }
+        };
+        outgoing.task.take();
+        let (_, response) = result.context("SIP INVITE task ended unexpectedly")??;
+        let response = response.context("INVITE ended without a final response")?;
+        ensure!(
+            (200..300).contains(&u16::from(response.status_code.clone())),
+            "INVITE failed with {}",
+            response.status_code
+        );
+        let permit = outgoing.permit.take().context("missing SIP call slot")?;
+        let mut call = self.call(media, outgoing.dialog.clone(), states, permit);
+        let prepare = async {
+            let sdp = sdp_text(&response.headers, response.body())?;
+            call.media.apply_answer(sdp).await
+        };
+        if let Err(error) = prepare.await {
+            let _ = call.hangup().await;
+            return Err(error);
+        }
+        call.wait_ready().await?;
+        Ok(call)
+    }
+
+    pub async fn answer_next(&mut self, media: Media) -> Result<Call> {
+        self.next_offer().await?.answer(media).await
+    }
+
+    /// Respond with 180 Ringing and return an offer for a caller to answer or reject.
+    pub async fn next_offer(&mut self) -> Result<OfferedCall> {
+        ensure!(
+            self.account.is_some(),
+            "guest mode only supports outbound calls"
+        );
+        loop {
+            let IncomingCall {
+                mut transaction,
+                permit,
+            } = tokio::select! {
+                () = self.stop.cancelled() => bail!("the WSS connection was lost while waiting for calls"),
+                call = self.pending.recv() => call.context("incoming SIP channel closed")?,
+            };
+            let offer = match sdp_text(&transaction.original.headers, transaction.original.body()) {
+                Ok(sdp) => sdp.to_owned(),
+                Err(_) => {
+                    let _ = transaction.reply(StatusCode::NotAcceptableHere).await;
+                    continue;
+                }
+            };
+            let caller = transaction
+                .original
+                .from_header()
+                .and_then(|header| header.typed())
+                .ok()
+                .and_then(|from| from.uri.auth.map(|auth| auth.user))
+                .unwrap_or_default();
+            let (sender, states) = self.dialogs.new_dialog_state_channel();
+            let dialog = match self.dialogs.get_or_create_server_invite(
+                &transaction,
+                sender,
+                None,
+                Some(self.contact.clone()),
+            ) {
+                Ok(dialog) => dialog,
+                Err(_) => {
+                    let _ = transaction
+                        .reply(StatusCode::CallTransactionDoesNotExist)
+                        .await;
+                    continue;
+                }
+            };
+            let mut driver = dialog.clone();
+            let stop = self.stop.clone();
+            let guard = DialogGuard::new(&self.dialogs, dialog.id());
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    _ = driver.handle(&mut transaction) => {}
+                }
+            });
+            let offered = OfferedCall {
+                caller,
+                offer,
+                pending: Some(IncomingDialog {
+                    dialog,
+                    states,
+                    stop: self.stop.clone(),
+                    guard,
+                    permit,
+                }),
+            };
+            if let Some(pending) = &offered.pending {
+                pending.dialog.ringing(None, None)?;
+            }
+            return Ok(offered);
+        }
+    }
+
+    fn call(
+        &self,
+        media: Media,
+        dialog: InviteDialog,
+        states: DialogStateReceiver,
+        permit: OwnedSemaphorePermit,
+    ) -> Call {
+        let guard = DialogGuard::new(&self.dialogs, dialog.id());
+        Call {
+            media,
+            dialog,
+            states,
+            stop: self.stop.clone(),
+            guard: Some(guard),
+            _permit: permit,
+        }
+    }
+
+    pub async fn close(self) -> Result<()> {
+        let Some(account) = &self.account else {
+            return Ok(());
+        };
+        account.refresh_stop.cancel();
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
+        let mut registration = account.registration.lock().await;
+        register(&mut registration, &account.registrar, 0).await
+    }
+}
+
+impl Drop for SipClient {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl Drop for OutgoingDialog {
+    fn drop(&mut self) {
+        if self.permit.is_some() && self.task.is_none() && self.dialog.state().is_terminated() {
+            self.dialogs.remove_dialog(&self.dialog.id());
+            return;
+        }
+        let (Some(permit), Ok(runtime)) =
+            (self.permit.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let dialog = self.dialog.clone();
+        let dialogs = Arc::clone(&self.dialogs);
+        let task = self.task.take();
+        runtime.spawn(async move {
+            let _permit = permit;
+            if let Some(mut task) = task {
+                let _ = timeout(Duration::from_secs(5), dialog.cancel()).await;
+                if timeout(SIP_TIMEOUT, &mut task).await.is_err() {
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+            // A successful response may race cancellation. Drive its ACK to
+            // completion before hanging up instead of abandoning the dialog.
+            if matches!(dialog.state(), DialogState::Confirmed(..)) {
+                let _ = timeout(Duration::from_secs(5), dialog.hangup()).await;
+            }
+            dialogs.remove_dialog(&dialog.id());
+        });
+    }
+}
+
+impl OfferedCall {
+    pub fn caller(&self) -> &str {
+        &self.caller
+    }
+
+    pub async fn ended(&mut self) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        wait_dialog_end(&pending.dialog, &mut pending.states, &pending.stop).await;
+    }
+
+    pub fn reject(self) -> Result<()> {
+        self.reject_with(StatusCode::Decline)
+    }
+
+    fn reject_with(&self, status: StatusCode) -> Result<()> {
+        if let Some(pending) = &self.pending {
+            pending.dialog.reject(Some(status), None)?;
+        }
+        Ok(())
+    }
+
+    pub async fn answer(mut self, media: Media) -> Result<Call> {
+        let answer = match media.answer(&self.offer).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                let _ = self.reject_with(StatusCode::NotAcceptableHere);
+                return Err(error);
+            }
+        };
+        let pending = self.pending.as_ref().context("missing SIP offer")?;
+        ensure!(
+            !pending.dialog.state().is_terminated(),
+            "caller ended the call before it could be answered"
+        );
+        pending.dialog.accept(
+            Some(vec![Header::ContentType(SDP_CONTENT_TYPE.into())]),
+            Some(answer.into_bytes()),
+        )?;
+        let pending = self.pending.take().context("missing SIP offer")?;
+        let mut call = Call {
+            media,
+            dialog: pending.dialog,
+            states: pending.states,
+            stop: pending.stop,
+            guard: Some(pending.guard),
+            _permit: pending.permit,
+        };
+        timeout(SIP_TIMEOUT, call.wait_ack())
+            .await
+            .context("SIP ACK timed out")??;
+        call.wait_ready().await?;
+        Ok(call)
+    }
+}
+
+impl Drop for OfferedCall {
+    fn drop(&mut self) {
+        let _ = self.reject_with(StatusCode::TemporarilyUnavailable);
+    }
+}
+
+impl Call {
+    pub fn has_ended(&self) -> bool {
+        self.stop.is_cancelled() || self.dialog.state().is_terminated()
+    }
+
+    pub async fn ended(&mut self) {
+        wait_dialog_end(&self.dialog, &mut self.states, &self.stop).await;
+        self.media.close();
+    }
+
+    async fn next_state(&mut self) -> Option<DialogState> {
+        tokio::select! {
+            state = self.states.recv() => state,
+            () = self.stop.cancelled() => None,
+        }
+    }
+
+    async fn wait_ack(&mut self) -> Result<()> {
+        while let Some(state) = self.next_state().await {
+            match state {
+                DialogState::Confirmed(..) => return Ok(()),
+                DialogState::Terminated(..) => break,
+                _ => {}
+            }
+        }
+        bail!("the call ended before SIP ACK");
+    }
+
+    async fn wait_ready(&mut self) -> Result<()> {
+        let result = tokio::select! {
+            () = wait_dialog_end(&self.dialog, &mut self.states, &self.stop) => {
+                Err(anyhow::anyhow!("the SIP call ended before audio connected"))
+            }
+            result = self.media.wait_connected() => result,
+        };
+        if result.is_err() {
+            let _ = self.hangup().await;
+        }
+        result
+    }
+
+    pub async fn hangup(&mut self) -> Result<()> {
+        self.media.close();
+        if !self.has_ended() {
+            timeout(Duration::from_secs(5), self.dialog.hangup())
+                .await
+                .context("SIP hangup timed out")??;
+        }
+        self.guard.take();
+        Ok(())
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if self.has_ended()
+            || !matches!(
+                self.dialog.state(),
+                DialogState::WaitAck(..) | DialogState::Confirmed(..)
+            )
+        {
+            return;
+        }
+        if let (Some(guard), Ok(runtime)) =
+            (self.guard.take(), tokio::runtime::Handle::try_current())
+        {
+            let dialog = self.dialog.clone();
+            runtime.spawn(async move {
+                let _guard = guard;
+                let _ = timeout(Duration::from_secs(5), dialog.hangup()).await;
+            });
+        }
+    }
+}
+
+async fn wait_dialog_end(
+    dialog: &InviteDialog,
+    states: &mut DialogStateReceiver,
+    stop: &CancellationToken,
+) {
+    while !dialog.state().is_terminated() {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            state = states.recv() => {
+                if state.is_none() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn parse_uri(value: &str, field: &str) -> Result<Uri> {
+    ensure!(
+        !value.chars().any(char::is_whitespace),
+        "{field} contains whitespace"
+    );
+    let uri: Uri = value
+        .parse()
+        .with_context(|| format!("invalid {field} SIP URI"))?;
+    ensure!(
+        matches!(uri.scheme, Some(Scheme::Sip | Scheme::Sips)),
+        "{field} needs a sip: or sips: URI"
+    );
+    ensure!(
+        uri.headers.is_empty()
+            && !uri
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.password.is_some()),
+        "{field} cannot contain a password or URI headers"
+    );
+    Ok(uri)
+}
+
+fn sdp_text<'a>(headers: &rsipstack::sip::Headers, body: &'a [u8]) -> Result<&'a str> {
+    ensure!(
+        headers.iter().any(|header| {
+            matches!(header, Header::ContentType(_))
+                && header
+                    .value()
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(SDP_CONTENT_TYPE)
+        }),
+        "SIP message must contain an application/sdp offer or answer"
+    );
+    std::str::from_utf8(body).context("SIP SDP is not UTF-8")
+}
+
+async fn register(registration: &mut Registration, registrar: &Uri, expires: u32) -> Result<()> {
+    let response = timeout(
+        SIP_TIMEOUT,
+        registration.register(registrar.clone(), Some(expires)),
+    )
+    .await
+    .context("SIP REGISTER timed out")??;
+    ensure!(
+        response.status_code == StatusCode::OK,
+        "SIP REGISTER failed with {}",
+        response.status_code
+    );
+    Ok(())
+}
+
+async fn refresh_registration(
+    registration: Arc<Mutex<Registration>>,
+    registrar: Uri,
+    connection: CancellationToken,
+    stop: CancellationToken,
+) {
+    loop {
+        let expires = registration.lock().await.expires();
+        let delay = Duration::from_millis(u64::from(expires.max(1)) * 750);
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = sleep(delay) => {}
+        }
+        let mut registration = registration.lock().await;
+        tokio::select! {
+            () = stop.cancelled() => return,
+            result = register(&mut registration, &registrar, REGISTER_EXPIRY) => {
+                if result.is_err() {
+                    connection.cancel();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn connect_wss(config: &SipConfig) -> Result<SipSocket> {
+    let url = config.wss()?;
+    let mut request = url.as_str().into_client_request()?;
+    request
+        .headers_mut()
+        .insert(SEC_WEBSOCKET_PROTOCOL, "sip".parse()?);
+    if let Some(origin) = &config.origin {
+        request
+            .headers_mut()
+            .insert(ORIGIN, origin.parse().context("invalid SIP Origin")?);
+    }
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(128 * 1024))
+        .max_frame_size(Some(128 * 1024));
+    let (socket, response) = timeout(
+        SIP_TIMEOUT,
+        connect_async_tls_with_config(request, Some(ws_config), true, Some(tls_connector(config)?)),
+    )
+    .await
+    .context("WSS handshake timed out")?
+    .context("WSS handshake failed")?;
+    ensure!(
+        response
+            .headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .is_some_and(|value| value == "sip"),
+        "the WSS server did not negotiate the SIP subprotocol"
+    );
+    Ok(socket)
+}
+
+fn tls_connector(config: &SipConfig) -> Result<Connector> {
+    let mut extra_roots = Vec::new();
+    if let Some(path) = &config.ca_pem {
+        let mut file = BufReader::new(
+            std::fs::File::open(path)
+                .with_context(|| format!("cannot open CA PEM {}", path.display()))?,
+        );
+        extra_roots = rustls_pemfile::certs(&mut file).collect::<std::io::Result<_>>()?;
+        ensure!(!extra_roots.is_empty(), "CA PEM contains no certificate");
+    }
+    if config.system_tls {
+        let mut builder = native_tls::TlsConnector::builder();
+        builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
+        for cert in extra_roots {
+            builder.add_root_certificate(native_tls::Certificate::from_der(cert.as_ref())?);
+        }
+        return Ok(Connector::NativeTls(builder.build()?));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in extra_roots {
+        roots.add(cert)?;
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Connector::Rustls(Arc::new(tls)))
+}
+
+async fn serve_wss(
+    mut socket: SipSocket,
+    stop: &CancellationToken,
+    connection: SipConnection,
+    flow: SipAddr,
+    incoming: mpsc::UnboundedSender<TransportEvent>,
+    mut outgoing: mpsc::Receiver<TransportEvent>,
+) -> Result<()> {
+    let interval = Duration::from_secs(25);
+    let mut keepalive = interval_at(Instant::now() + interval, interval);
+    loop {
+        let write = tokio::select! {
+            () = stop.cancelled() => break,
+            _ = keepalive.tick() => Message::Ping(bytes::Bytes::new()),
+            event = outgoing.recv() => match event {
+                Some(TransportEvent::Incoming(sip, ..)) => match String::from_utf8(sip.to_bytes()) {
+                    Ok(text) => Message::Text(text.into()),
+                    Err(error) => Message::Binary(error.into_bytes().into()),
+                },
+                Some(_) => continue,
+                None => break,
+            },
+            message = socket.next() => {
+                let payload = match message.transpose()? {
+                    Some(Message::Text(text)) => text.into(),
+                    Some(Message::Binary(bytes)) => bytes,
+                    Some(Message::Ping(_)) => {
+                        timeout(SIP_TIMEOUT, socket.flush()).await??;
+                        continue;
+                    }
+                    Some(Message::Close(_)) | None => break,
+                    Some(_) => continue,
+                };
+                if payload.as_ref() != b"\r\n\r\n" {
+                    if let Ok(sip) = SipMessage::try_from(payload.as_ref()) {
+                        incoming.send(TransportEvent::Incoming(sip, connection.clone(), flow.clone()))?;
+                    }
+                    continue;
+                }
+                Message::Text("\r\n".into())
+            }
+        };
+        timeout(SIP_TIMEOUT, socket.send(write)).await??;
+    }
+    let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
+    Ok(())
+}

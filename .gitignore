@@ -1,0 +1,12 @@
+/target/
+/build/
+/out/
+/winpipe/target/
+/winpipe/Cargo.lock
+*.local.json
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.log

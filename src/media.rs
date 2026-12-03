@@ -1,0 +1,850 @@
+use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use audio_codec::{CodecType, create_decoder, create_encoder};
+use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
+use webrtc::api::APIBuilder;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
+use webrtc::dtls_transport::dtls_role::DTLSRole;
+pub use webrtc::dtls_transport::dtls_transport_state::RTCDtlsTransportState as DtlsTransportState;
+pub use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState as IceConnectionState;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+pub use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as PeerConnectionState;
+use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtp::header::Header;
+pub use webrtc::rtp::packet::Packet as RtpPacket;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::sdp::description::common::Attribute;
+use webrtc::track::track_local::TrackLocalWriter;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+use webrtc::track::track_remote::TrackRemote;
+
+use crate::config::{AudioCodec, IceServerConfig};
+pub const PHONE_RATE: usize = 8_000;
+
+const FRAME_SAMPLES: usize = PHONE_RATE / 50;
+const FRAME_DURATION: Duration = Duration::from_millis(20);
+const MIN_FRAME_SPACING: Duration = Duration::from_millis(19);
+const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
+const DTLS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
+
+impl AudioCodec {
+    fn payload_type(self) -> u8 {
+        match self {
+            Self::Pcmu => 0,
+            Self::Pcma => 8,
+        }
+    }
+
+    fn sdp_name(self) -> &'static str {
+        match self {
+            Self::Pcmu => "PCMU",
+            Self::Pcma => "PCMA",
+        }
+    }
+
+    fn capability(self) -> RTCRtpCodecCapability {
+        RTCRtpCodecCapability {
+            mime_type: format!("audio/{}", self.sdp_name()),
+            clock_rate: PHONE_RATE as u32,
+            ..Default::default()
+        }
+    }
+
+    fn codec_type(self) -> CodecType {
+        match self {
+            Self::Pcmu => CodecType::PCMU,
+            Self::Pcma => CodecType::PCMA,
+        }
+    }
+}
+
+pub trait RtpObserver: Send + Sync {
+    fn on_egress(&self, _packet: &RtpPacket) {}
+    fn on_ingress(&self, _packet: &RtpPacket) {}
+    fn on_send_complete(&self, _payload_type: u8) {}
+}
+
+type RtpObservers = Arc<RwLock<Vec<Arc<dyn RtpObserver>>>>;
+
+pub struct Media {
+    pc: Arc<RTCPeerConnection>,
+    stop: CancellationToken,
+    player: MediaPlayer,
+    pcm: Option<mpsc::Receiver<Vec<i16>>>,
+    peer_state: watch::Receiver<PeerConnectionState>,
+    ice_state: watch::Receiver<IceConnectionState>,
+    dtls_state: watch::Receiver<DtlsTransportState>,
+}
+
+#[derive(Clone)]
+pub struct MediaPlayer {
+    track: Arc<TrackLocalStaticRTP>,
+    observers: RtpObservers,
+    codec: AudioCodec,
+    ssrc: u32,
+    stop: CancellationToken,
+    clock: Arc<Mutex<RtpClock>>,
+    lead_in_frames: usize,
+}
+
+struct RtpClock {
+    epoch: Instant,
+    sequence: u16,
+}
+
+impl Media {
+    pub async fn new(servers: &[IceServerConfig], codec: AudioCodec) -> Result<Self> {
+        let mut config = RTCConfiguration::default();
+        for spec in servers {
+            ensure!(
+                !spec.urls.is_empty(),
+                "an ICE server needs at least one URL"
+            );
+            for url in &spec.urls {
+                ensure!(
+                    url.starts_with("stun:")
+                        || url.strip_prefix("turn:").is_some_and(|rest| {
+                            rest.split_once('?')
+                                .is_none_or(|(_, query)| query == "transport=udp")
+                        }),
+                    "ICE servers must use stun: or turn: over UDP"
+                );
+            }
+            let credential = if spec.username.is_empty() {
+                String::new()
+            } else {
+                let password =
+                    std::env::var("SIP_TURN_PASSWORD").context("set SIP_TURN_PASSWORD")?;
+                ensure!(!password.is_empty(), "SIP_TURN_PASSWORD is empty");
+                password
+            };
+            config.ice_servers.push(RTCIceServer {
+                urls: spec.urls.clone(),
+                username: spec.username.clone(),
+                credential,
+            });
+        }
+
+        let audio = codec.capability();
+        let mut engine = MediaEngine::default();
+        engine.register_codec(
+            RTCRtpCodecParameters {
+                capability: audio.clone(),
+                payload_type: codec.payload_type(),
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )?;
+        let registry = register_default_interceptors(Registry::new(), &mut engine)?;
+        let mut settings = SettingEngine::default();
+        settings.set_answering_dtls_role(DTLSRole::Server)?;
+        let api = APIBuilder::new()
+            .with_media_engine(engine)
+            .with_setting_engine(settings)
+            .with_interceptor_registry(registry)
+            .build();
+        let pc = Arc::new(api.new_peer_connection(config).await?);
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            audio,
+            "audio".into(),
+            "phone".into(),
+        ));
+        let rtc_sender = pc.add_track(track.clone()).await?;
+        let ssrc = rtc_sender
+            .get_parameters()
+            .await
+            .encodings
+            .first()
+            .context("outgoing WebRTC track has no RTP encoding")?
+            .ssrc;
+
+        let (peer_tx, peer_state) = watch::channel(pc.connection_state());
+        pc.on_peer_connection_state_change(Box::new(move |state| {
+            peer_tx.send_replace(state);
+            Box::pin(async {})
+        }));
+        let (ice_tx, ice_state) = watch::channel(pc.ice_connection_state());
+        pc.on_ice_connection_state_change(Box::new(move |state| {
+            ice_tx.send_replace(state);
+            Box::pin(async {})
+        }));
+        let dtls = pc.dtls_transport();
+        let (dtls_tx, dtls_state) = watch::channel(dtls.state());
+        dtls.on_state_change(Box::new(move |state| {
+            dtls_tx.send_replace(state);
+            Box::pin(async {})
+        }));
+
+        let stop = CancellationToken::new();
+        let observers = RtpObservers::default();
+        let (sender, pcm) = mpsc::channel(250);
+        let receive_stop = stop.clone();
+        let receive_observers = observers.clone();
+        pc.on_track(Box::new(move |track, _, _| {
+            let stop = receive_stop.clone();
+            let observers = receive_observers.clone();
+            let pcm = sender.clone();
+            Box::pin(async move {
+                if track.kind() == RTPCodecType::Audio {
+                    tokio::spawn(receive_pcm(track, stop, pcm, codec, observers));
+                }
+            })
+        }));
+        let rtcp_stop = stop.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 1500];
+            tokio::select! {
+                () = rtcp_stop.cancelled() => {}
+                () = async { while rtc_sender.read(&mut buf).await.is_ok() {} } => {}
+            }
+        });
+        let close_pc = pc.clone();
+        let close_stop = stop.clone();
+        tokio::spawn(async move {
+            close_stop.cancelled().await;
+            let _ = close_pc.close().await;
+        });
+
+        Ok(Self {
+            pc,
+            player: MediaPlayer {
+                track,
+                observers,
+                codec,
+                ssrc,
+                stop: stop.clone(),
+                clock: Arc::new(Mutex::new(RtpClock {
+                    epoch: Instant::now(),
+                    sequence: ssrc as u16,
+                })),
+                lead_in_frames: 0,
+            },
+            stop,
+            pcm: Some(pcm),
+            peer_state,
+            ice_state,
+            dtls_state,
+        })
+    }
+
+    pub fn player(&self) -> MediaPlayer {
+        self.player.clone()
+    }
+
+    pub fn observe_rtp(&self, observer: Arc<dyn RtpObserver>) {
+        self.player
+            .observers
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(observer);
+    }
+
+    pub fn take_pcm(&mut self) -> Result<mpsc::Receiver<Vec<i16>>> {
+        self.pcm
+            .take()
+            .context("the incoming audio receiver was already taken")
+    }
+
+    pub fn state(&self) -> watch::Receiver<PeerConnectionState> {
+        self.peer_state.clone()
+    }
+
+    pub fn ice_state(&self) -> watch::Receiver<IceConnectionState> {
+        self.ice_state.clone()
+    }
+
+    pub fn dtls_state(&self) -> watch::Receiver<DtlsTransportState> {
+        self.dtls_state.clone()
+    }
+
+    pub fn close(&self) {
+        self.stop.cancel();
+    }
+
+    pub async fn offer(&self) -> Result<String> {
+        self.local_sdp(self.pc.create_offer(None).await?).await
+    }
+
+    pub async fn answer(&self, offer: &str) -> Result<String> {
+        self.set_remote(RTCSdpType::Offer, offer).await?;
+        self.local_sdp(self.pc.create_answer(None).await?).await
+    }
+
+    pub async fn apply_answer(&self, answer: &str) -> Result<()> {
+        self.set_remote(RTCSdpType::Answer, answer).await
+    }
+
+    async fn local_sdp(&self, description: RTCSessionDescription) -> Result<String> {
+        let mut gathering = self.pc.gathering_complete_promise().await;
+        self.pc.set_local_description(description).await?;
+        timeout(Duration::from_secs(12), gathering.recv())
+            .await
+            .context("ICE candidate gathering timed out")?;
+        Ok(self
+            .pc
+            .local_description()
+            .await
+            .context("local SDP missing")?
+            .sdp)
+    }
+
+    async fn set_remote(&self, kind: RTCSdpType, sdp: &str) -> Result<()> {
+        let parse = match kind {
+            RTCSdpType::Offer => RTCSessionDescription::offer,
+            RTCSdpType::Answer => RTCSessionDescription::answer,
+            _ => bail!("remote SDP must be an offer or answer"),
+        };
+        let mut description = parse(sdp.to_owned()).context("invalid remote SDP")?;
+        let mut parsed = description.unmarshal().context("invalid remote SDP")?;
+        let unbundled_audio = parsed.media_descriptions.len() == 1
+            && !parsed.attributes.iter().any(|attr| {
+                attr.key == "group"
+                    && attr
+                        .value
+                        .as_deref()
+                        .and_then(|value| value.split_ascii_whitespace().next())
+                        .is_some_and(|group| group.eq_ignore_ascii_case("BUNDLE"))
+            });
+        let mut audio_sections = parsed.media_descriptions.iter_mut().filter(|section| {
+            section.media_name.media == "audio" && section.media_name.port.value != 0
+        });
+        let audio = audio_sections.next().context("remote SDP rejected audio")?;
+        ensure!(
+            audio_sections.next().is_none(),
+            "only one audio stream is supported"
+        );
+        ensure!(
+            audio
+                .media_name
+                .protos
+                .join("/")
+                .eq_ignore_ascii_case("UDP/TLS/RTP/SAVPF"),
+            "the SIP peer must offer WebRTC audio with DTLS-SRTP"
+        );
+        ensure!(
+            audio
+                .attributes
+                .iter()
+                .chain(&parsed.attributes)
+                .any(|attr| {
+                    attr.key == "fingerprint"
+                        && attr.value.as_ref().is_some_and(|value| !value.is_empty())
+                }),
+            "remote SDP lacks a DTLS fingerprint"
+        );
+        let codec = self.player.codec;
+        let payload = codec.payload_type().to_string();
+        ensure!(
+            audio.media_name.formats.contains(&payload),
+            "the SIP peer must offer G.711 {}",
+            codec.sdp_name()
+        );
+
+        // RFC 4145 permits the DTLS role at session level. webrtc-rs reads it
+        // from the media section when selecting the active or passive side.
+        let inherited_setup = parsed
+            .attributes
+            .iter()
+            .find(|attr| attr.key == "setup")
+            .filter(|_| !audio.attributes.iter().any(|attr| attr.key == "setup"));
+        if let Some(setup) = inherited_setup {
+            audio.attributes.push(setup.clone());
+        }
+
+        // Static G.711 payload types can omit rtpmap. The media engine
+        // matches codecs using explicit mappings, so provide the default.
+        let has_rtpmap = audio.attributes.iter().any(|attr| {
+            attr.key == "rtpmap"
+                && attr
+                    .value
+                    .as_deref()
+                    .and_then(|value| value.split_ascii_whitespace().next())
+                    == Some(payload.as_str())
+        });
+        if !has_rtpmap {
+            audio.attributes.push(Attribute {
+                key: "rtpmap".into(),
+                value: Some(format!("{payload} {}/{PHONE_RATE}", codec.sdp_name())),
+            });
+        }
+
+        // webrtc-rs associates RTP receivers to SDP m-lines by MID. A
+        // non-BUNDLE SIP peer can omit MID for a single audio stream.
+        let assigned_mid = if unbundled_audio && !audio.attributes.iter().any(|a| a.key == "mid") {
+            match kind {
+                RTCSdpType::Offer => Some("0".into()),
+                RTCSdpType::Answer => self
+                    .pc
+                    .local_description()
+                    .await
+                    .and_then(|offer| offer.unmarshal().ok())
+                    .and_then(|offer| {
+                        let [local_audio] = offer.media_descriptions.as_slice() else {
+                            return None;
+                        };
+                        if local_audio.media_name.media != "audio"
+                            || local_audio.media_name.port.value == 0
+                        {
+                            return None;
+                        }
+                        local_audio.attributes.iter().find_map(|attr| {
+                            (attr.key == "mid").then(|| attr.value.clone()).flatten()
+                        })
+                    }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let assigned_mid = if let Some(mid) = assigned_mid {
+            audio.attributes.push(Attribute {
+                key: "mid".into(),
+                value: Some(mid),
+            });
+            true
+        } else {
+            false
+        };
+
+        // SDP allows session directions and defaults an omitted direction
+        // to sendrecv. WebRTC's transceiver code reads only media attributes.
+        let assigned_direction = !audio
+            .attributes
+            .iter()
+            .any(|attr| sdp_direction(attr).is_some());
+        if assigned_direction {
+            let direction = parsed
+                .attributes
+                .iter()
+                .find_map(sdp_direction)
+                .unwrap_or("sendrecv");
+            audio.attributes.push(Attribute {
+                key: direction.into(),
+                value: None,
+            });
+        }
+
+        if inherited_setup.is_some() || !has_rtpmap || assigned_mid || assigned_direction {
+            description = parse(parsed.marshal())?;
+        }
+        self.pc.set_remote_description(description).await?;
+        if assigned_mid {
+            eprintln!("WebRTC normalisiert fehlende Audio-MID im SIP-SDP.");
+        }
+        if assigned_direction {
+            eprintln!("WebRTC ergänzt die Audio-Richtung aus dem SIP-SDP.");
+        }
+        Ok(())
+    }
+
+    pub async fn wait_connected(&self) -> Result<()> {
+        let mut peer = self.state();
+        let mut ice = self.ice_state();
+        let connection = async {
+            peer.wait_for(|state| {
+                matches!(
+                    state,
+                    PeerConnectionState::Connected
+                        | PeerConnectionState::Failed
+                        | PeerConnectionState::Closed
+                )
+            })
+            .await
+            .map(|state| *state)
+        };
+        let ice_ready = async {
+            ice.wait_for(|state| {
+                matches!(
+                    state,
+                    IceConnectionState::Connected | IceConnectionState::Completed
+                )
+            })
+            .await
+            .map(|_| ())
+        };
+        pin_mut!(connection);
+        let (stage, result) = tokio::select! {
+            status = &mut connection => ("dtls", Ok(status)),
+            ready = timeout(ICE_CONNECTION_TIMEOUT, ice_ready) => match ready {
+                Ok(Ok(())) => ("dtls", timeout(DTLS_CONNECTION_TIMEOUT, connection).await),
+                Ok(Err(closed)) => ("ice", Ok(Err(closed))),
+                Err(elapsed) => ("ice", Err(elapsed)),
+            },
+        };
+        let state = match result {
+            Ok(status) => status.context("WebRTC state channel closed")?,
+            Err(elapsed) => {
+                let diagnostics = self.connection_diagnostics().await;
+                return Err(elapsed).with_context(|| {
+                    format!("ICE/DTLS connection timed out (stage={stage}, {diagnostics})")
+                });
+            }
+        };
+        if state != PeerConnectionState::Connected {
+            bail!(
+                "ICE/DTLS connection failed ({})",
+                self.connection_diagnostics().await
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn connection_diagnostics(&self) -> String {
+        let local = self.pc.local_description().await;
+        let remote = self.pc.remote_description().await;
+        format!(
+            "ICE={:?}, peer={:?}, DTLS={:?}, local SDP [{}], remote SDP [{}]",
+            *self.ice_state.borrow(),
+            *self.peer_state.borrow(),
+            *self.dtls_state.borrow(),
+            ice_sdp_summary(local),
+            ice_sdp_summary(remote),
+        )
+    }
+}
+
+fn sdp_direction(attr: &Attribute) -> Option<&'static str> {
+    match attr.key.as_str() {
+        "sendrecv" => Some("sendrecv"),
+        "sendonly" => Some("sendonly"),
+        "recvonly" => Some("recvonly"),
+        "inactive" => Some("inactive"),
+        _ => None,
+    }
+}
+
+fn ice_sdp_summary(description: Option<RTCSessionDescription>) -> String {
+    let Some(parsed) = description.and_then(|description| description.unmarshal().ok()) else {
+        return "absent".into();
+    };
+    let active = parsed
+        .media_descriptions
+        .iter()
+        .filter(|section| section.media_name.port.value != 0);
+    let active_sections = active.clone().count();
+    let audio = active
+        .clone()
+        .find(|section| section.media_name.media == "audio");
+    let audio_attributes = audio.into_iter().flat_map(|section| &section.attributes);
+    let attributes = audio_attributes.clone().chain(&parsed.attributes);
+    let candidate_count = attributes
+        .clone()
+        .filter(|attr| attr.key == "candidate")
+        .count();
+    let ice_lite = attributes.clone().any(|attr| attr.key == "ice-lite");
+    let has_ice_attribute = |key: &str| {
+        attributes.clone().any(|attr| {
+            attr.key == key && attr.value.as_ref().is_some_and(|value| !value.is_empty())
+        })
+    };
+    let ice_credentials = has_ice_attribute("ice-ufrag") && has_ice_attribute("ice-pwd");
+    let setup = match attributes
+        .clone()
+        .find(|attr| attr.key == "setup")
+        .and_then(|attr| attr.value.as_deref())
+    {
+        Some("active") => "active",
+        Some("passive") => "passive",
+        Some("actpass") => "actpass",
+        Some(_) => "other",
+        None => "absent",
+    };
+    let mid = match audio_attributes.clone().find(|attr| attr.key == "mid") {
+        Some(attr) => match attr.value.as_deref() {
+            Some(value)
+                if !value.is_empty()
+                    && value.len() <= 16
+                    && value.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+            {
+                value
+            }
+            _ => "redacted",
+        },
+        None => "absent",
+    };
+    let direction = audio_attributes.clone().find_map(sdp_direction);
+    let session_direction = parsed.attributes.iter().find_map(sdp_direction);
+    let (direction, direction_scope) = match (direction, session_direction) {
+        (Some(direction), _) => (direction, "media"),
+        (None, Some(direction)) => (direction, "session"),
+        (None, None) => ("sendrecv", "default"),
+    };
+    let ssrcs = audio_attributes
+        .clone()
+        .filter(|attr| attr.key == "ssrc")
+        .filter_map(|attr| {
+            attr.value
+                .as_deref()?
+                .split_ascii_whitespace()
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
+    let payloads = audio
+        .into_iter()
+        .flat_map(|section| &section.media_name.formats)
+        .filter_map(|text| text.parse::<u8>().ok())
+        .filter(|&payload| payload < 128)
+        .collect::<BTreeSet<_>>();
+    let payloads = payloads.into_iter().collect::<Vec<_>>();
+    let codec_mapping = |expected_pt, standard_name: &str, mono_name: &str| {
+        let mapping = audio_attributes
+            .clone()
+            .filter_map(|attr| {
+                if attr.key != "rtpmap" {
+                    return None;
+                }
+                let mut tokens = attr.value.as_deref()?.split_ascii_whitespace();
+                let pt = tokens.next()?.parse::<u8>().ok()?;
+                (pt == expected_pt).then(|| tokens.next()).flatten()
+            })
+            .next();
+        match mapping {
+            Some(mapping) if mapping.eq_ignore_ascii_case(standard_name) => {
+                standard_name.to_owned()
+            }
+            Some(mapping) if mapping.eq_ignore_ascii_case(mono_name) => mono_name.to_owned(),
+            Some(_) => "other".into(),
+            None => "absent".into(),
+        }
+    };
+    let pcmu = codec_mapping(0, "PCMU/8000", "PCMU/8000/1");
+    let pcma = codec_mapping(8, "PCMA/8000", "PCMA/8000/1");
+    let rtcp_mux = audio_attributes.clone().any(|attr| attr.key == "rtcp-mux");
+    format!(
+        "candidates={candidate_count}, credentials={ice_credentials}, lite={ice_lite}, setup={setup}, \
+         sections={active_sections}, mid={mid}, direction={direction}({direction_scope}), ssrcs={ssrcs}, \
+         payloads={payloads:?}, rtpmap0={pcmu}, rtpmap8={pcma}, rtcp-mux={rtcp_mux}"
+    )
+}
+
+impl Drop for Media {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl MediaPlayer {
+    pub fn with_rtp_lead_in(mut self, frames: usize) -> Self {
+        self.lead_in_frames = frames;
+        self
+    }
+
+    pub async fn play(&self, pcm: &[i16]) -> Result<()> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        self.play_frames(stream::iter(pcm.chunks(FRAME_SAMPLES)), |_| {})
+            .await
+    }
+
+    pub async fn play_stream(&self, pcm: mpsc::Receiver<Vec<i16>>) -> Result<()> {
+        self.play_stream_with_start(pcm, |_| {}).await
+    }
+
+    /// Report the number of lead-in frames just before queuing the first source frame.
+    pub async fn play_stream_with_start(
+        &self,
+        pcm: mpsc::Receiver<Vec<i16>>,
+        on_first_audio: impl FnOnce(usize),
+    ) -> Result<()> {
+        let frames = stream::unfold(
+            (pcm, Vec::new().into_iter()),
+            |(mut pcm, mut pending)| async {
+                let mut frame = [0; FRAME_SAMPLES];
+                let mut filled = 0;
+                while filled < frame.len() {
+                    if pending.len() == 0 {
+                        let Some(chunk) = pcm.recv().await else { break };
+                        pending = chunk.into_iter();
+                    }
+                    for sample in pending.by_ref().take(frame.len() - filled) {
+                        frame[filled] = sample;
+                        filled += 1;
+                    }
+                }
+                (filled > 0).then_some((frame, (pcm, pending)))
+            },
+        );
+        self.play_frames(frames, on_first_audio).await
+    }
+
+    async fn play_frames<S>(&self, frames: S, on_first_audio: impl FnOnce(usize)) -> Result<()>
+    where
+        S: Stream,
+        S::Item: AsRef<[i16]>,
+    {
+        let mut clock = self.clock.lock().await;
+        pin_mut!(frames);
+        let mut first = if self.lead_in_frames == 0 {
+            let Some(first) = self.next_frame(&mut frames).await? else {
+                return Ok(());
+            };
+            Some(first)
+        } else {
+            None
+        };
+        let start = Instant::now();
+        let mut timestamp = self.ssrc.wrapping_add(
+            (start.duration_since(clock.epoch).as_micros() * PHONE_RATE as u128 / 1_000_000) as u32,
+        );
+        let payload_type = self.codec.payload_type();
+        let mut encoder = create_encoder(self.codec.codec_type());
+        let mut marker = true;
+        let mut send = async |frame: &[i16], scheduled_at: Instant| -> Result<Instant> {
+            let packet = RtpPacket {
+                header: Header {
+                    version: 2,
+                    marker,
+                    payload_type,
+                    sequence_number: clock.sequence,
+                    timestamp,
+                    ssrc: self.ssrc,
+                    ..Default::default()
+                },
+                payload: encoder.encode(frame).into(),
+            };
+            let bytes = self.track.write_rtp(&packet).await?;
+            ensure!(bytes != 0, "the WebRTC audio track has no active transport");
+            for observer in self
+                .observers
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+            {
+                observer.on_egress(&packet);
+                observer.on_send_complete(payload_type);
+            }
+            clock.sequence = clock.sequence.wrapping_add(1);
+            marker = false;
+            timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
+            // Stay on the 20 ms grid while limiting catch-up after a late wake.
+            Ok((scheduled_at + FRAME_DURATION).max(Instant::now() + MIN_FRAME_SPACING))
+        };
+
+        let mut send_at = start;
+        let mut lead_sent = 0;
+        if self.lead_in_frames != 0 {
+            let next = frames.next();
+            pin_mut!(next);
+            loop {
+                self.wait_tick(send_at).await?;
+                if first.is_none() {
+                    match next.as_mut().now_or_never() {
+                        Some(Some(frame)) => first = Some(frame),
+                        Some(None) => return Ok(()),
+                        None => {}
+                    }
+                }
+                if lead_sent >= self.lead_in_frames && first.is_some() {
+                    break;
+                }
+                send_at = send(&[0; FRAME_SAMPLES], send_at).await?;
+                lead_sent += 1;
+            }
+        } else {
+            self.wait_tick(send_at).await?;
+        }
+
+        on_first_audio(lead_sent);
+        let mut chunk = first;
+        while let Some(samples) = chunk {
+            let mut frame = [0; FRAME_SAMPLES];
+            let samples = samples.as_ref();
+            frame[..samples.len()].copy_from_slice(samples);
+            send_at = send(&frame, send_at).await?;
+            chunk = self.next_frame(&mut frames).await?;
+            self.wait_tick(send_at).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_tick(&self, deadline: Instant) -> Result<()> {
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => bail!("the media connection is closed"),
+            result = wait_rtp_deadline(deadline) => result,
+        }
+    }
+
+    async fn next_frame<S: Stream + Unpin>(&self, frames: &mut S) -> Result<Option<S::Item>> {
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => bail!("the media connection is closed"),
+            frame = frames.next() => Ok(frame),
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn wait_rtp_deadline(deadline: Instant) -> Result<()> {
+    if deadline > Instant::now() {
+        // Rust's Windows sleep uses a high-resolution waitable timer when available.
+        let deadline = deadline.into_std();
+        tokio::task::spawn_blocking(move || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
+        })
+        .await
+        .context("RTP timer task failed")?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn wait_rtp_deadline(deadline: Instant) -> Result<()> {
+    tokio::time::sleep_until(deadline).await;
+    Ok(())
+}
+
+async fn receive_pcm(
+    track: Arc<TrackRemote>,
+    stop: CancellationToken,
+    pcm: mpsc::Sender<Vec<i16>>,
+    codec: AudioCodec,
+    observers: RtpObservers,
+) {
+    let payload_type = codec.payload_type();
+    let mut decoder = create_decoder(codec.codec_type());
+    let mut buffer = [0; 1500];
+    loop {
+        let packet = tokio::select! {
+            packet = track.read(&mut buffer) => packet,
+            () = stop.cancelled() => return,
+        };
+        let Ok((packet, _)) = packet else {
+            return;
+        };
+        for observer in observers
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+        {
+            observer.on_ingress(&packet);
+        }
+        if packet.header.payload_type == payload_type && !packet.payload.is_empty() {
+            match pcm.try_send(decoder.decode(&packet.payload)) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+            }
+        }
+    }
+}

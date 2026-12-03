@@ -1,0 +1,82 @@
+# SIP TAPI
+
+Ein Rust-Softphone für SIP über WebSocket Secure (WSS). Unter Windows stellt ein eigener TAPI-Service-Provider der angebundenen Anwendung eine Telefonleitung bereit. Das Gespräch läuft über Mikrofon und Lautsprecher des Rechners. Ubuntu unterstützt denselben SIP-Client mit Konsolensteuerung.
+
+```text
+Cobra oder andere TAPI-Anwendung
+           │ Windows TAPI
+           ▼
+StreetblockSipTapi.tsp
+           │ lokale Named Pipe
+           ▼
+sip-tapi ───── SIP/WSS ───── SIP-Server
+    │          WebRTC / DTLS-SRTP
+    └── Standardmikrofon und Standardlautsprecher
+```
+
+Wählen, Klingeln, Annehmen und Auflegen sind für eine Leitung mit einem aktiven Gespräch vorgesehen. Bei einem eingehenden Ruf liefert der Provider die Rufnummer an die TAPI-Anwendung, sofern der SIP-Server sie übermittelt. Die Anwendung entscheidet, ob sie dazu einen Kontakt öffnet. Der Client nimmt Gespräche manuell an und zeichnet keine Audiodaten auf. Die SIP- und Medienimplementierung stammt aus [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
+
+## SIP-Konto konfigurieren
+
+Kopiere `config.example.json` nach `config.local.json`. Trage den WSS-Endpunkt und die SIP-Adresse des für den Rechner vorgesehenen Kontos ein. Setze bei Bedarf den abweichenden Authentifizierungsnamen in `sip.auth_user`. Der Endpunkt muss SIP über WSS und WebRTC-Medien mit ICE und DTLS-SRTP unterstützen. Eine gewöhnliche SIP-Adresse mit UDP-Port genügt für diese Verbindung nicht.
+
+Mit `sip.ca_pem` kann eine zusätzliche Zertifizierungsstelle hinterlegt werden. Mit `sip.system_tls: true` wird der Zertifikatsspeicher des Systems verwendet. Wenn euer Endpunkt STUN oder TURN erfordert, trage die Server in `ice_servers` ein. Die Zugangsdaten liest der Client aus den Umgebungsvariablen `SIP_PASSWORD` und bei authentifiziertem TURN aus `SIP_TURN_PASSWORD`.
+
+## Unter Ubuntu
+
+Vorausgesetzt sind aktuelles Rust sowie ein C-Compiler und die Entwicklungsbibliotheken für ALSA und OpenSSL.
+
+```bash
+sudo apt install build-essential pkg-config libasound2-dev libssl-dev
+cp config.example.json config.local.json
+read -rsp 'SIP-Passwort: ' SIP_PASSWORD
+printf '\n'
+export SIP_PASSWORD
+cargo run --locked --features headset --bin sip-tapi -- --config config.local.json
+unset SIP_PASSWORD
+```
+
+Die Konsole akzeptiert `dial NUMMER`, `answer`, `hangup` und `quit`. Rufnummern können aus drei bis zwanzig Ziffern mit einem optionalen führenden Plus bestehen. Das Headset muss vor dem Gespräch als Standardgerät für Ein- und Ausgabe ausgewählt sein.
+
+## Unter Windows
+
+Baue den Client mit Rust für `x86_64-pc-windows-msvc` und den Provider mit CMake, Visual Studio Build Tools und Windows SDK. Client, Provider und Cobra laufen beim Pilotversuch in derselben Windows-Installation.
+
+```powershell
+cargo build --locked --target x86_64-pc-windows-msvc --features headset --bin sip-tapi
+cmake -S windows -B build/tapi -A x64
+cmake --build build/tapi --config Release
+```
+
+Führe in einer administrativen PowerShell aus dem Repository die Installation aus. Notiere die vom Werkzeug ausgegebene Provider-ID für die Deinstallation.
+
+```powershell
+Copy-Item build/tapi/Release/StreetblockSipTapi.tsp "$env:WINDIR\System32\StreetblockSipTapi.tsp"
+.\build\tapi\Release\tapi-probe.exe install
+.\build\tapi\Release\tapi-probe.exe list
+```
+
+Starte den Client in der Windows-Sitzung, die auch das Headset nutzt. Trage zuvor die Daten in `config.local.json` ein.
+
+```powershell
+$env:SIP_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'SIP-Passwort' -AsSecureString)).Password
+try {
+    .\target\x86_64-pc-windows-msvc\debug\sip-tapi.exe --config config.local.json
+} finally {
+    Remove-Item Env:SIP_PASSWORD
+}
+```
+
+Mit `.\build\tapi\Release\tapi-probe.exe watch` kannst du in einem zweiten Fenster die Leitungsereignisse prüfen. `tapi-probe.exe dial <Testnummer>` startet einen Anruf über TAPI. Wähle anschließend in Cobras Telefonieeinstellungen die installierte Streetblock-SIP-Leitung aus und prüfe Klickwahl sowie die Zuordnung eines eingehenden Anrufs. Die Auswahl des Anbieters und die Kontaktanzeige müssen mit der eingesetzten Cobra-Version geprüft werden.
+
+Zur Deinstallation den Client und die TAPI-Anwendung beenden und `tapi-probe.exe uninstall <Provider-ID>` als Administrator ausführen. Anschließend kann die Datei `StreetblockSipTapi.tsp` aus `System32` entfernt werden.
+
+Der Pilot ist für einen Windows-Rechner mit einem vertrauenswürdigen Nutzer vorgesehen. Die Named Pipe ist rechnerlokal und gibt dem Nutzer des Clients sowie den lokalen Dienstkonten `NetworkService` und `LocalSystem` Zugriff. Der Provider verwendet einen festen Pipe-Namen. Für einen freigegebenen Mehrbenutzer- oder Terminalserver muss die Identität des Pipe-Servers zusätzlich geprüft und die Leitung pro Sitzung zugeordnet werden.
+
+## Lokale Tests
+
+```bash
+cargo test --locked --features headset
+```
+
+Die Loopback-Tests verwenden einen lokalen SIP/WSS-Server und temporäre Zertifikate. Sie benötigen kein SIP-Konto. Die Tests für den Audiopfad arbeiten mit synthetischen Samples.

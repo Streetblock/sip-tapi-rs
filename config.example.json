@@ -1,0 +1,13 @@
+{
+  "sip": {
+    "wss_url": "wss://pbx.example.net/ws",
+    "address": "sip:1001@pbx.example.net",
+    "registrar": null,
+    "auth_user": null,
+    "origin": null,
+    "ca_pem": null,
+    "system_tls": false
+  },
+  "audio_codec": "PCMU",
+  "ice_servers": []
+}
