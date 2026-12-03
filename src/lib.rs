@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod call_service;
 pub mod config;
 pub mod cti;
 #[cfg(feature = "headset")]

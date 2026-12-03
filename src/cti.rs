@@ -2,36 +2,9 @@
 
 use tokio::sync::{broadcast, mpsc};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Command {
-    Dial { id: u32, number: String },
-    Answer { id: u32 },
-    Drop { id: u32 },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum State {
-    Dialing,
-    Ringback,
-    Offering,
-    Connected,
-    Disconnected,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Event {
-    pub id: u32,
-    pub state: State,
-    pub number: String,
-}
-
 #[cfg(any(windows, test))]
-const INCOMING_ID: u32 = 1 << 31;
-
-pub fn valid_number(value: &str) -> bool {
-    let digits = value.strip_prefix('+').unwrap_or(value);
-    (3..=20).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
-}
+use crate::call_service::INCOMING_ID;
+pub use crate::call_service::{Command, Event, State, valid_number};
 
 #[cfg(any(windows, test))]
 fn decode(line: &str) -> Option<Command> {

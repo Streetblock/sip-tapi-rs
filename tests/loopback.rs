@@ -6,12 +6,13 @@ use futures_util::{SinkExt, StreamExt};
 use rsipstack::dialog::authenticate::verify_digest;
 use rsipstack::sip::{Header, Headers, Method, Request, Response, SipMessage, StatusCode, typed};
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use sip_tapi_rs::config::{AudioCodec, SipConfig};
+use sip_tapi_rs::call_service::{CallService, Command, Event, LocalCommand, State};
+use sip_tapi_rs::config::{AudioCodec, Config, SipConfig};
 use sip_tapi_rs::media::{Media, MediaPlayer, PeerConnectionState, RtpObserver, RtpPacket};
 use sip_tapi_rs::sip::{Call, SipClient};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -19,6 +20,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request as Upgrade, Response as Upgraded};
 use tokio_tungstenite::tungstenite::http::header::{ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use tokio_util::sync::CancellationToken;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -126,6 +128,139 @@ impl Pair {
         assert_eq!(registered, [if self.guest_caller { 0 } else { 2 }, 2]);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn call_service_routes_addressed_and_local_commands_without_headset() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (sip, _cert_files, proxy) = proxy().await?;
+        let bob_config = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..sip.clone()
+        };
+        let config = Config {
+            sip,
+            audio_codecs: None,
+            audio_codec: Some(AudioCodec::Pcmu),
+            ice_servers: Vec::new(),
+        };
+        let (alice, mut bob) = tokio::try_join!(
+            SipClient::connect(&config.sip, PASSWORD.into(), true),
+            SipClient::connect(&bob_config, PASSWORD.into(), true),
+        )?;
+
+        let (addressed, addressed_rx) = mpsc::channel(4);
+        let (local, local_rx) = mpsc::channel(4);
+        let (events, mut observed) = broadcast::channel(8);
+        let service = CallService::new(addressed_rx, local_rx, events, CancellationToken::new());
+        let run = service.run(
+            alice,
+            &config,
+            |media| {
+                let player = media.player();
+                Ok(async move {
+                    player.play(&[3_000; 160 * 3]).await?;
+                    std::future::pending::<Result<()>>().await
+                })
+            },
+            |_| {},
+        );
+
+        let drive = async {
+            addressed
+                .send(Command::Dial {
+                    id: 23,
+                    number: "200".into(),
+                })
+                .await?;
+            let mut call = bob
+                .answer_next(Media::new(&[], AudioCodec::Pcmu).await?)
+                .await?;
+            for state in [State::Dialing, State::Ringback, State::Connected] {
+                assert_eq!(
+                    observed.recv().await?,
+                    Event {
+                        id: 23,
+                        state,
+                        number: "200".into()
+                    }
+                );
+            }
+            let mut pcm = call.media.take_pcm()?;
+            check_samples(
+                pcm.recv().await.context("missing synthetic call audio")?,
+                3_000,
+            );
+
+            addressed
+                .send(Command::Dial {
+                    id: 24,
+                    number: "201".into(),
+                })
+                .await?;
+            assert_eq!(
+                observed.recv().await?,
+                Event {
+                    id: 24,
+                    state: State::Disconnected,
+                    number: "201".into(),
+                }
+            );
+
+            local.send(LocalCommand::Hangup).await?;
+            timeout(Duration::from_secs(5), call.ended())
+                .await
+                .context("local hangup did not reach Bob")?;
+            assert!(call.has_ended());
+            assert_eq!(
+                observed.recv().await?,
+                Event {
+                    id: 23,
+                    state: State::Disconnected,
+                    number: "200".into(),
+                }
+            );
+            drop(call);
+
+            let reply_to_offer = async {
+                let offer = observed.recv().await?;
+                assert_eq!(offer.state, State::Offering);
+                assert!(offer.id >= (1 << 31));
+                addressed.send(Command::Answer { id: offer.id }).await?;
+                assert_eq!(
+                    observed.recv().await?,
+                    Event {
+                        state: State::Connected,
+                        ..offer.clone()
+                    },
+                );
+                Ok::<_, anyhow::Error>(offer)
+            };
+            let dial_back = bob.dial(
+                "sip:alice@example.invalid",
+                Media::new(&[], AudioCodec::Pcmu).await?,
+            );
+            let (mut incoming, offer) = tokio::try_join!(dial_back, reply_to_offer)?;
+            incoming.hangup().await?;
+            assert_eq!(
+                observed.recv().await?,
+                Event {
+                    state: State::Disconnected,
+                    ..offer
+                },
+            );
+
+            local.send(LocalCommand::Quit).await?;
+            bob.close().await
+        };
+
+        tokio::try_join!(run, drive)?;
+        assert_eq!(proxy.await??, [2, 2]);
+        Ok(())
+    })
+    .await
+    .context("headset-free call service loopback timed out")?
 }
 
 #[tokio::test]
