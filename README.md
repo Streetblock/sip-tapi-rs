@@ -38,6 +38,14 @@ unset SIP_PASSWORD
 
 Die Konsole akzeptiert `dial NUMMER`, `answer`, `hangup` und `quit`. Rufnummern können aus drei bis zwanzig Ziffern mit einem optionalen führenden Plus bestehen. Das Headset muss vor dem Gespräch als Standardgerät für Ein- und Ausgabe ausgewählt sein.
 
+Für einen einzelnen Anruf bei einem WSS-Anbieter mit Gastzugang kann der Client direkt mit `--guest SIP_URI` gestartet werden. Beispiel für eine eigene lokale Testgegenstelle:
+
+```bash
+cargo run --locked --features headset --bin sip-tapi -- --config config.local.json --guest sip:echo@example.invalid
+```
+
+In diesem Modus verbindet sich der Client ohne SIP-Anmeldung mit der konfigurierten WSS-Gegenstelle und beendet sich nach dem Anruf.
+
 ## Unter Windows
 
 Baue den Client mit Rust für `x86_64-pc-windows-msvc` und den Provider mit CMake, Visual Studio Build Tools und Windows SDK. Client, Provider und Cobra laufen beim Pilotversuch in derselben Windows-Installation.

@@ -22,6 +22,9 @@ const FIRST_CONSOLE_ID: u32 = INCOMING_ID - 1;
 struct Cli {
     #[arg(short, long, default_value = "config.local.json")]
     config: PathBuf,
+    /// Place one direct SIP call as a guest using the configured WSS endpoint.
+    #[arg(long, value_name = "SIP_URI")]
+    guest: Option<String>,
 }
 
 struct Controls {
@@ -48,6 +51,9 @@ struct CallEvents<'a> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::read(&cli.config)?;
+    if let Some(destination) = cli.guest {
+        return run_guest(&config, &destination).await;
+    }
     let address = config
         .sip
         .address
@@ -56,30 +62,42 @@ async fn main() -> Result<()> {
     let dial_host = address.host_with_port.to_string();
     let password = std::env::var("SIP_PASSWORD").context("set SIP_PASSWORD")?;
     let mut client = SipClient::connect(&config.sip, password, true).await?;
-    let stop = CancellationToken::new();
-    let signal = stop.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            signal.cancel();
-        }
-    });
     let (events, _) = broadcast::channel(32);
     let (tapi, commands) = mpsc::channel(16);
     if let Err(error) = cti::spawn(tapi, events.clone()) {
         client.close().await?;
         return Err(error);
     }
-    let mut controls = Controls {
-        tapi: commands,
-        console: read_console(),
-        stop,
-        console_id: FIRST_CONSOLE_ID,
-    };
+    let mut controls = Controls::new(commands);
 
     println!("SIP registered. Commands: dial NUMBER, answer, hangup, quit");
     let result = run(&mut client, &config, &dial_host, &mut controls, &events).await;
     let unregister = client.close().await;
     result.and(unregister)
+}
+
+async fn run_guest(config: &Config, destination: &str) -> Result<()> {
+    let target: Uri = destination.parse().context("invalid guest SIP URI")?;
+    let label = target
+        .auth
+        .as_ref()
+        .map(|auth| auth.user.as_str())
+        .filter(|user| !user.chars().any(char::is_control))
+        .unwrap_or_default();
+    let client = SipClient::connect_guest(&config.sip).await?;
+    let (_, commands) = mpsc::channel(1);
+    let mut controls = Controls::new(commands);
+    let (events, _) = broadcast::channel(8);
+    let call = CallEvents {
+        events: &events,
+        id: FIRST_CONSOLE_ID,
+        number: label,
+    };
+    println!("Guest SIP call. Commands: hangup, quit");
+    let result = dial(&client, config, destination, &mut controls, &call).await;
+    call.publish(State::Disconnected);
+    let close = client.close().await;
+    result.and(close)
 }
 
 async fn run(
@@ -95,15 +113,8 @@ async fn run(
             command = controls.receive(None) => match command {
                 Some(Command::Dial { id, number }) => {
                     let call = CallEvents { events, id, number: &number };
-                    call.publish(State::Dialing);
                     let destination = format!("sip:{number}@{dial_host}");
-                    let setup = async {
-                        let media = Media::new(&config.ice_servers, config.audio_codec).await?;
-                        client.dial_with_ringback(&destination, media, || {
-                            call.publish(State::Ringback);
-                        }).await
-                    };
-                    call.finish(connect_and_run(setup, controls, &call).await);
+                    call.finish(dial(client, config, &destination, controls, &call).await);
                 }
                 Some(_) => {}
                 None => return Ok(()),
@@ -119,6 +130,23 @@ async fn run(
             }
         }
     }
+}
+
+async fn dial(
+    client: &SipClient,
+    config: &Config,
+    destination: &str,
+    controls: &mut Controls,
+    events: &CallEvents<'_>,
+) -> Result<()> {
+    events.publish(State::Dialing);
+    let setup = async {
+        let media = Media::new(&config.ice_servers, config.audio_codec).await?;
+        client
+            .dial_with_ringback(destination, media, || events.publish(State::Ringback))
+            .await
+    };
+    connect_and_run(setup, controls, events).await
 }
 
 async fn handle_offer(
@@ -203,6 +231,22 @@ async fn run_media(
 }
 
 impl Controls {
+    fn new(tapi: mpsc::Receiver<Command>) -> Self {
+        let stop = CancellationToken::new();
+        let signal = stop.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                signal.cancel();
+            }
+        });
+        Self {
+            tapi,
+            console: read_console(),
+            stop,
+            console_id: FIRST_CONSOLE_ID,
+        }
+    }
+
     async fn receive(&mut self, active: Option<u32>) -> Option<Command> {
         loop {
             let line = tokio::select! {
