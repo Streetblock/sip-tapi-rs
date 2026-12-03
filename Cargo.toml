@@ -41,5 +41,8 @@ rcgen = "0.14"
 tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
+[patch.crates-io]
+dtls = { path = "vendor/dtls" }
+
 [lints.rust]
 unsafe_code = "forbid"

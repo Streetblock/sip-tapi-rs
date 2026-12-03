@@ -787,8 +787,6 @@ dependencies = [
 [[package]]
 name = "dtls"
 version = "0.17.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5e96e126d5c585f3984bf212f699d9ee2d7b103570a98c5c472c9ea16401d1e"
 dependencies = [
  "aes",
  "aes-gcm",
