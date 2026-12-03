@@ -4,7 +4,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use audio_codec::{CodecType, create_decoder, create_encoder};
+use audio_codec::opus::OpusApplication;
+use audio_codec::{
+    CodecType, Decoder, Encoder, create_decoder, create_encoder, create_opus_encoder,
+};
 use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{Instant, timeout};
@@ -29,19 +32,23 @@ use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
 use webrtc::sdp::description::common::Attribute;
-use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
-use webrtc::track::track_local::{TrackLocal, TrackLocalContext, TrackLocalWriter};
+use webrtc::sdp::description::media::MediaDescription;
+use webrtc::track::track_local::{TrackLocal, TrackLocalContext};
 use webrtc::track::track_remote::TrackRemote;
 
 use crate::config::{AudioCodec, IceServerConfig};
 pub const PHONE_RATE: usize = 8_000;
 
-const FRAME_SAMPLES: usize = PHONE_RATE / 50;
+const OPUS_PCM_RATE: u32 = 16_000;
+const OPUS_RTP_RATE: u32 = 48_000;
+const MAX_OPUS_PACKET_MS: usize = 120;
+const MAX_FRAME_SAMPLES: usize = OPUS_PCM_RATE as usize / 50;
 const FRAME_DURATION: Duration = Duration::from_millis(20);
 const MIN_FRAME_SPACING: Duration = Duration::from_millis(19);
 const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const DTLS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
-const DTMF_PAYLOAD_TYPE: u8 = 101;
+const DTMF_NARROWBAND_PT: u8 = 101;
+const DTMF_WIDEBAND_PT: u8 = 126;
 const DTMF_TONE_FRAMES: u8 = 5;
 const DTMF_END_PACKETS: u8 = 3;
 
@@ -50,6 +57,7 @@ impl AudioCodec {
         match self {
             Self::Pcmu => 0,
             Self::Pcma => 8,
+            Self::Opus => 111,
         }
     }
 
@@ -57,21 +65,38 @@ impl AudioCodec {
         match self {
             Self::Pcmu => "PCMU",
             Self::Pcma => "PCMA",
+            Self::Opus => "opus",
+        }
+    }
+
+    fn pcm_rate(self) -> u32 {
+        match self {
+            Self::Opus => OPUS_PCM_RATE,
+            Self::Pcmu | Self::Pcma => PHONE_RATE as u32,
+        }
+    }
+
+    fn rtp_rate(self) -> u32 {
+        match self {
+            Self::Opus => OPUS_RTP_RATE,
+            Self::Pcmu | Self::Pcma => PHONE_RATE as u32,
+        }
+    }
+
+    fn encoder(self) -> Box<dyn Encoder> {
+        match self {
+            Self::Pcmu => create_encoder(CodecType::PCMU),
+            Self::Pcma => create_encoder(CodecType::PCMA),
+            Self::Opus => create_opus_encoder(OPUS_PCM_RATE, 1, OpusApplication::Voip),
         }
     }
 
     fn capability(self) -> RTCRtpCodecCapability {
         RTCRtpCodecCapability {
             mime_type: format!("audio/{}", self.sdp_name()),
-            clock_rate: PHONE_RATE as u32,
+            clock_rate: self.rtp_rate(),
+            channels: if self == Self::Opus { 2 } else { 0 },
             ..Default::default()
-        }
-    }
-
-    fn codec_type(self) -> CodecType {
-        match self {
-            Self::Pcmu => CodecType::PCMU,
-            Self::Pcma => CodecType::PCMA,
         }
     }
 }
@@ -86,6 +111,7 @@ type RtpObservers = Arc<RwLock<Vec<Arc<dyn RtpObserver>>>>;
 
 pub struct Media {
     pc: Arc<RTCPeerConnection>,
+    codecs: Vec<AudioCodec>,
     stop: CancellationToken,
     player: MediaPlayer,
     pcm: Option<mpsc::Receiver<Vec<i16>>>,
@@ -98,8 +124,6 @@ pub struct Media {
 pub struct MediaPlayer {
     track: Arc<AudioTrack>,
     observers: RtpObservers,
-    codec: AudioCodec,
-    ssrc: u32,
     stop: CancellationToken,
     clock: Arc<Mutex<RtpClock>>,
     dtmf: mpsc::Sender<Vec<u8>>,
@@ -113,13 +137,29 @@ struct RtpClock {
 }
 
 struct AudioTrack {
-    voice: TrackLocalStaticRTP,
-    dtmf: RwLock<Option<DtmfBinding>>,
+    negotiation: RwLock<Option<AudioNegotiation>>,
+    binding: RwLock<Option<Arc<AudioBinding>>>,
+}
+
+#[derive(Clone, Copy)]
+struct AudioPayload {
+    codec: AudioCodec,
+    payload_type: u8,
 }
 
 #[derive(Clone)]
-struct DtmfBinding {
+struct AudioNegotiation {
+    primary: AudioPayload,
+    receive: Vec<AudioPayload>,
+}
+
+struct AudioBinding {
     context: TrackLocalContext,
+    voice: AudioPayload,
+    dtmf: Option<DtmfBinding>,
+}
+
+struct DtmfBinding {
     payload_type: u8,
     events: u16,
 }
@@ -132,6 +172,12 @@ struct DtmfEvent {
 
 impl Media {
     pub async fn new(servers: &[IceServerConfig], codec: AudioCodec) -> Result<Self> {
+        Self::with_codecs(servers, &[codec]).await
+    }
+
+    /// Create a send/receive audio stream with the codecs listed in preference order.
+    pub async fn with_codecs(servers: &[IceServerConfig], codecs: &[AudioCodec]) -> Result<Self> {
+        ensure!(!codecs.is_empty(), "at least one audio codec is required");
         let mut config = RTCConfiguration::default();
         for spec in servers {
             ensure!(
@@ -163,29 +209,37 @@ impl Media {
             });
         }
 
-        let audio = codec.capability();
         let mut engine = MediaEngine::default();
-        engine.register_codec(
-            RTCRtpCodecParameters {
-                capability: audio.clone(),
-                payload_type: codec.payload_type(),
-                ..Default::default()
-            },
-            RTPCodecType::Audio,
-        )?;
-        engine.register_codec(
-            RTCRtpCodecParameters {
-                capability: RTCRtpCodecCapability {
-                    mime_type: MIME_TYPE_TELEPHONE_EVENT.into(),
-                    clock_rate: PHONE_RATE as u32,
-                    sdp_fmtp_line: "0-15".into(),
+        for &codec in codecs {
+            engine.register_codec(
+                RTCRtpCodecParameters {
+                    capability: codec.capability(),
+                    payload_type: codec.payload_type(),
                     ..Default::default()
                 },
-                payload_type: DTMF_PAYLOAD_TYPE,
-                ..Default::default()
-            },
-            RTPCodecType::Audio,
-        )?;
+                RTPCodecType::Audio,
+            )?;
+        }
+        for (rate, payload_type) in [
+            (PHONE_RATE as u32, DTMF_NARROWBAND_PT),
+            (OPUS_RTP_RATE, DTMF_WIDEBAND_PT),
+        ] {
+            if codecs.iter().any(|codec| codec.rtp_rate() == rate) {
+                engine.register_codec(
+                    RTCRtpCodecParameters {
+                        capability: RTCRtpCodecCapability {
+                            mime_type: MIME_TYPE_TELEPHONE_EVENT.into(),
+                            clock_rate: rate,
+                            sdp_fmtp_line: "0-15".into(),
+                            ..Default::default()
+                        },
+                        payload_type,
+                        ..Default::default()
+                    },
+                    RTPCodecType::Audio,
+                )?;
+            }
+        }
         let registry = register_default_interceptors(Registry::new(), &mut engine)?;
         let mut settings = SettingEngine::default();
         settings.set_answering_dtls_role(DTLSRole::Server)?;
@@ -196,8 +250,8 @@ impl Media {
             .build();
         let pc = Arc::new(api.new_peer_connection(config).await?);
         let track = Arc::new(AudioTrack {
-            voice: TrackLocalStaticRTP::new(audio, "audio".into(), "phone".into()),
-            dtmf: RwLock::new(None),
+            negotiation: RwLock::new(None),
+            binding: RwLock::new(None),
         });
         let rtc_sender = pc.add_track(track.clone()).await?;
         let ssrc = rtc_sender
@@ -230,13 +284,17 @@ impl Media {
         let (sender, pcm) = mpsc::channel(250);
         let receive_stop = stop.clone();
         let receive_observers = observers.clone();
+        let receive_audio = track.clone();
         pc.on_track(Box::new(move |track, _, _| {
             let stop = receive_stop.clone();
             let observers = receive_observers.clone();
             let pcm = sender.clone();
+            let audio = receive_audio.clone();
             Box::pin(async move {
-                if track.kind() == RTPCodecType::Audio {
-                    tokio::spawn(receive_pcm(track, stop, pcm, codec, observers));
+                if track.kind() == RTPCodecType::Audio
+                    && let Some(negotiation) = audio.negotiation()
+                {
+                    tokio::spawn(receive_pcm(track, stop, pcm, negotiation, observers));
                 }
             })
         }));
@@ -258,11 +316,10 @@ impl Media {
         let (dtmf, dtmf_receiver) = mpsc::channel(8);
         Ok(Self {
             pc,
+            codecs: codecs.to_vec(),
             player: MediaPlayer {
                 track,
                 observers,
-                codec,
-                ssrc,
                 stop: stop.clone(),
                 clock: Arc::new(Mutex::new(RtpClock {
                     epoch: Instant::now(),
@@ -278,6 +335,16 @@ impl Media {
             ice_state,
             dtls_state,
         })
+    }
+
+    /// The primary voice codec selected for this call.
+    pub fn audio_codec(&self) -> Result<AudioCodec> {
+        self.player.audio_codec()
+    }
+
+    /// The mono PCM sample rate used by both application audio ports.
+    pub fn pcm_sample_rate(&self) -> Result<u32> {
+        Ok(self.audio_codec()?.pcm_rate())
     }
 
     pub fn player(&self) -> MediaPlayer {
@@ -333,12 +400,26 @@ impl Media {
         timeout(Duration::from_secs(12), gathering.recv())
             .await
             .context("ICE candidate gathering timed out")?;
-        Ok(self
+        let local = self
             .pc
             .local_description()
             .await
-            .context("local SDP missing")?
-            .sdp)
+            .context("local SDP missing")?;
+        let mut sdp = local.unmarshal()?;
+        for audio in sdp.media_descriptions.iter_mut().filter(|section| {
+            section.media_name.media == "audio"
+                && section.media_name.formats.iter().any(|pt| {
+                    pt.parse::<u8>()
+                        .ok()
+                        .and_then(|pt| payload_codec(section, pt))
+                        == Some(AudioCodec::Opus)
+                })
+        }) {
+            audio
+                .attributes
+                .push(Attribute::new("ptime".into(), Some("20".into())));
+        }
+        Ok(sdp.marshal())
     }
 
     async fn set_remote(&self, kind: RTCSdpType, sdp: &str) -> Result<()> {
@@ -347,8 +428,34 @@ impl Media {
             RTCSdpType::Answer => RTCSessionDescription::answer,
             _ => bail!("remote SDP must be an offer or answer"),
         };
-        let mut description = parse(sdp.to_owned()).context("invalid remote SDP")?;
+        let description = parse(sdp.to_owned()).context("invalid remote SDP")?;
         let mut parsed = description.unmarshal().context("invalid remote SDP")?;
+        let local_offer = if kind == RTCSdpType::Answer {
+            let offer = self
+                .pc
+                .local_description()
+                .await
+                .context("missing local SIP SDP offer")?;
+            ensure!(
+                offer.sdp_type == RTCSdpType::Offer,
+                "expected a local SIP SDP offer"
+            );
+            Some(offer.unmarshal().context("invalid local SIP SDP offer")?)
+        } else {
+            None
+        };
+        let offered_audio = local_offer
+            .as_ref()
+            .map(|offer| {
+                offer
+                    .media_descriptions
+                    .iter()
+                    .find(|section| {
+                        section.media_name.media == "audio" && section.media_name.port.value != 0
+                    })
+                    .context("local SIP offer has no audio stream")
+            })
+            .transpose()?;
         let unbundled_audio = parsed.media_descriptions.len() == 1
             && !parsed.attributes.iter().any(|attr| {
                 attr.key == "group"
@@ -385,13 +492,7 @@ impl Media {
                 }),
             "remote SDP lacks a DTLS fingerprint"
         );
-        let codec = self.player.codec;
-        let payload = codec.payload_type().to_string();
-        ensure!(
-            audio.media_name.formats.contains(&payload),
-            "the SIP peer must offer G.711 {}",
-            codec.sdp_name()
-        );
+        let negotiation = self.negotiate_audio(audio, offered_audio)?;
 
         // RFC 4145 permits the DTLS role at session level. webrtc-rs reads it
         // from the media section when selecting the active or passive side.
@@ -404,46 +505,25 @@ impl Media {
             audio.attributes.push(setup.clone());
         }
 
-        // Static G.711 payload types can omit rtpmap. The media engine
-        // matches codecs using explicit mappings, so provide the default.
-        let has_rtpmap = audio.attributes.iter().any(|attr| {
-            attr.key == "rtpmap"
-                && attr
-                    .value
-                    .as_deref()
-                    .and_then(|value| value.split_ascii_whitespace().next())
-                    == Some(payload.as_str())
-        });
-        if !has_rtpmap {
-            audio.attributes.push(Attribute {
-                key: "rtpmap".into(),
-                value: Some(format!("{payload} {}/{PHONE_RATE}", codec.sdp_name())),
-            });
-        }
-
         // webrtc-rs associates RTP receivers to SDP m-lines by MID. A
         // non-BUNDLE SIP peer can omit MID for a single audio stream.
         let assigned_mid = if unbundled_audio && !audio.attributes.iter().any(|a| a.key == "mid") {
             match kind {
                 RTCSdpType::Offer => Some("0".into()),
-                RTCSdpType::Answer => self
-                    .pc
-                    .local_description()
-                    .await
-                    .and_then(|offer| offer.unmarshal().ok())
-                    .and_then(|offer| {
-                        let [local_audio] = offer.media_descriptions.as_slice() else {
-                            return None;
-                        };
-                        if local_audio.media_name.media != "audio"
-                            || local_audio.media_name.port.value == 0
-                        {
-                            return None;
-                        }
-                        local_audio.attributes.iter().find_map(|attr| {
-                            (attr.key == "mid").then(|| attr.value.clone()).flatten()
-                        })
-                    }),
+                RTCSdpType::Answer => local_offer.as_ref().and_then(|offer| {
+                    let [local_audio] = offer.media_descriptions.as_slice() else {
+                        return None;
+                    };
+                    if local_audio.media_name.media != "audio"
+                        || local_audio.media_name.port.value == 0
+                    {
+                        return None;
+                    }
+                    local_audio
+                        .attributes
+                        .iter()
+                        .find_map(|attr| (attr.key == "mid").then(|| attr.value.clone()).flatten())
+                }),
                 _ => None,
             }
         } else {
@@ -477,10 +557,12 @@ impl Media {
             });
         }
 
-        if inherited_setup.is_some() || !has_rtpmap || assigned_mid || assigned_direction {
-            description = parse(parsed.marshal())?;
+        let description = parse(parsed.marshal())?;
+        self.player.track.set_negotiation(Some(negotiation));
+        if let Err(error) = self.pc.set_remote_description(description).await {
+            self.player.track.set_negotiation(None);
+            return Err(error.into());
         }
-        self.pc.set_remote_description(description).await?;
         if assigned_mid {
             eprintln!("WebRTC normalisiert fehlende Audio-MID im SIP-SDP.");
         }
@@ -488,6 +570,90 @@ impl Media {
             eprintln!("WebRTC ergänzt die Audio-Richtung aus dem SIP-SDP.");
         }
         Ok(())
+    }
+
+    fn negotiate_audio(
+        &self,
+        audio: &mut MediaDescription,
+        offered_audio: Option<&MediaDescription>,
+    ) -> Result<AudioNegotiation> {
+        let mut receive: Vec<AudioPayload> = audio
+            .media_name
+            .formats
+            .iter()
+            .filter_map(|pt| {
+                let payload_type = pt.parse().ok()?;
+                let codec = payload_codec(audio, payload_type)?;
+                self.codecs.contains(&codec).then_some(AudioPayload {
+                    codec,
+                    payload_type,
+                })
+            })
+            .collect();
+        let primary = if let Some(offer) = offered_audio {
+            for payload in &receive {
+                let expected = offer.media_name.formats.iter().find_map(|format| {
+                    let pt = format.parse().ok()?;
+                    (payload_codec(offer, pt) == Some(payload.codec)).then_some(pt)
+                }).with_context(|| format!("SIP answer selected unoffered voice codec {}", payload.codec.sdp_name()))?;
+                ensure!(
+                    payload.payload_type == expected,
+                    "SIP answer remapped {} from RTP payload type {expected} to {}; asymmetric voice payload types are unsupported",
+                    payload.codec.sdp_name(), payload.payload_type
+                );
+            }
+            receive.first().copied()
+        } else {
+            self.codecs.iter().find_map(|codec| {
+                receive.iter().copied().find(|payload| payload.codec == *codec)
+            })
+        }.context("no mutually supported voice codec in the SIP SDP")?;
+
+        if offered_audio.is_none() {
+            // The answer uses one voice codec and at most one telephone-event rate.
+            let mut selected = vec![primary.payload_type];
+            if let Some(payload_type) = audio.media_name.formats.iter().find_map(|format| {
+                let pt = format.parse().ok()?;
+                let (name, rate, _) = rtpmap(audio, pt)?;
+                (name.eq_ignore_ascii_case("telephone-event") && rate == primary.codec.rtp_rate())
+                    .then_some(pt)
+            }) {
+                selected.push(payload_type);
+            }
+            audio.media_name.formats = selected.iter().map(u8::to_string).collect();
+            audio.attributes.retain(|attribute| {
+                let payload_specific =
+                    matches!(attribute.key.as_str(), "rtpmap" | "fmtp" | "rtcp-fb");
+                !payload_specific
+                    || attribute
+                        .value
+                        .as_deref()
+                        .and_then(|value| value.split_ascii_whitespace().next())
+                        .is_some_and(|pt| {
+                            pt == "*" || pt.parse::<u8>().is_ok_and(|pt| selected.contains(&pt))
+                        })
+            });
+            receive.retain(|payload| payload.payload_type == primary.payload_type);
+        }
+
+        // The WebRTC media engine needs explicit mappings for static G.711 payloads.
+        for payload in &receive {
+            if payload.payload_type == payload.codec.payload_type()
+                && payload.codec != AudioCodec::Opus
+                && rtpmap(audio, payload.payload_type).is_none()
+            {
+                audio.attributes.push(Attribute::new(
+                    "rtpmap".into(),
+                    Some(format!(
+                        "{} {}/{}",
+                        payload.payload_type,
+                        payload.codec.sdp_name(),
+                        payload.codec.rtp_rate()
+                    )),
+                ));
+            }
+        }
+        Ok(AudioNegotiation { primary, receive })
     }
 
     pub async fn wait_connected(&self) -> Result<()> {
@@ -679,13 +845,91 @@ impl Drop for Media {
     }
 }
 
+fn rtpmap(audio: &MediaDescription, payload_type: u8) -> Option<(&str, u32, Option<u16>)> {
+    audio
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.key == "rtpmap")
+        .find_map(|attribute| {
+            let mut fields = attribute.value.as_deref()?.split_ascii_whitespace();
+            if fields.next()?.parse::<u8>().ok()? != payload_type {
+                return None;
+            }
+            let mut encoding = fields.next()?.split('/');
+            let name = encoding.next()?;
+            let clock = encoding.next()?.parse().ok()?;
+            let channels = encoding.next().map(str::parse).transpose().ok()?;
+            Some((name, clock, channels))
+        })
+}
+
+fn payload_codec(audio: &MediaDescription, payload_type: u8) -> Option<AudioCodec> {
+    let static_codec = match payload_type {
+        0 => Some(AudioCodec::Pcmu),
+        8 => Some(AudioCodec::Pcma),
+        96..=127 => None,
+        _ => return None,
+    };
+    let Some((name, rate, channels)) = rtpmap(audio, payload_type) else {
+        return static_codec;
+    };
+    [AudioCodec::Opus, AudioCodec::Pcmu, AudioCodec::Pcma]
+        .into_iter()
+        .find(|&codec| {
+            static_codec.is_none_or(|fixed| fixed == codec)
+                && name.eq_ignore_ascii_case(codec.sdp_name())
+                && rate == codec.rtp_rate()
+                && channels.unwrap_or(1) == if codec == AudioCodec::Opus { 2 } else { 1 }
+        })
+}
+
+impl AudioTrack {
+    fn negotiation(&self) -> Option<AudioNegotiation> {
+        self.negotiation
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn set_negotiation(&self, negotiation: Option<AudioNegotiation>) {
+        *self
+            .negotiation
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = negotiation;
+    }
+
+    fn binding(&self) -> Result<Arc<AudioBinding>> {
+        self.binding
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .context("the WebRTC audio track has no active transport")
+    }
+}
+
 #[async_trait::async_trait]
 impl TrackLocal for AudioTrack {
     async fn bind(
         &self,
         context: &TrackLocalContext,
     ) -> webrtc::error::Result<RTCRtpCodecParameters> {
-        let voice = self.voice.bind(context).await?;
+        let voice = self
+            .negotiation()
+            .ok_or(webrtc::error::Error::ErrUnsupportedCodec)?
+            .primary;
+        let parameters = context
+            .codec_parameters()
+            .iter()
+            .find(|parameters| {
+                parameters.payload_type == voice.payload_type
+                    && parameters
+                        .capability
+                        .mime_type
+                        .eq_ignore_ascii_case(&voice.codec.capability().mime_type)
+                    && parameters.capability.clock_rate == voice.codec.rtp_rate()
+            })
+            .ok_or(webrtc::error::Error::ErrUnsupportedCodec)?
+            .clone();
         let dtmf = context
             .codec_parameters()
             .iter()
@@ -694,43 +938,51 @@ impl TrackLocal for AudioTrack {
                     .capability
                     .mime_type
                     .eq_ignore_ascii_case(MIME_TYPE_TELEPHONE_EVENT)
-                    && codec.capability.clock_rate == PHONE_RATE as u32
+                    && codec.capability.clock_rate == voice.codec.rtp_rate()
             })
             .map(|codec| DtmfBinding {
-                context: context.clone(),
                 payload_type: codec.payload_type,
                 events: dtmf_event_mask(&codec.capability.sdp_fmtp_line),
             });
-        *self.dtmf.write().unwrap_or_else(|error| error.into_inner()) = dtmf;
-        Ok(voice)
+        *self
+            .binding
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(AudioBinding {
+            context: context.clone(),
+            voice,
+            dtmf,
+        }));
+        Ok(parameters)
     }
 
     async fn unbind(&self, context: &TrackLocalContext) -> webrtc::error::Result<()> {
-        self.voice.unbind(context).await?;
-        let mut dtmf = self.dtmf.write().unwrap_or_else(|error| error.into_inner());
-        if dtmf
+        let mut binding = self
+            .binding
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if binding
             .as_ref()
             .is_some_and(|binding| binding.context.id() == context.id())
         {
-            *dtmf = None;
+            *binding = None;
         }
         Ok(())
     }
 
     fn id(&self) -> &str {
-        self.voice.id()
+        "audio"
     }
 
     fn rid(&self) -> Option<&str> {
-        self.voice.rid()
+        None
     }
 
     fn stream_id(&self) -> &str {
-        self.voice.stream_id()
+        "phone"
     }
 
     fn kind(&self) -> RTPCodecType {
-        self.voice.kind()
+        RTPCodecType::Audio
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -755,19 +1007,24 @@ fn dtmf_event_mask(fmtp: &str) -> u16 {
 }
 
 impl DtmfEvent {
-    fn packet(&self, binding: &DtmfBinding, sequence_number: u16) -> Result<RtpPacket> {
-        let duration = u16::from((self.index + 1).min(DTMF_TONE_FRAMES)) * FRAME_SAMPLES as u16;
+    fn packet(&self, binding: &AudioBinding, sequence_number: u16) -> Result<RtpPacket> {
+        let dtmf = binding
+            .dtmf
+            .as_ref()
+            .context("SIP peer did not negotiate a compatible telephone-event clock")?;
+        let clock_step = (binding.voice.codec.rtp_rate() / 50) as u16;
+        let duration = u16::from((self.index + 1).min(DTMF_TONE_FRAMES)) * clock_step;
         let end = if self.index + 1 >= DTMF_TONE_FRAMES {
             0x80
         } else {
             0
         };
         let [duration_hi, duration_lo] = duration.to_be_bytes();
-        let mut packet = RtpPacket {
+        Ok(RtpPacket {
             header: Header {
                 version: 2,
                 marker: self.index == 0,
-                payload_type: binding.payload_type,
+                payload_type: dtmf.payload_type,
                 sequence_number,
                 timestamp: self.timestamp,
                 ssrc: binding.context.ssrc(),
@@ -779,9 +1036,14 @@ impl DtmfEvent {
                 duration_hi,
                 duration_lo,
             ]),
-        };
-        if let Some(mid) = binding.context.mid()
-            && let Some(extension) = binding
+        })
+    }
+}
+
+impl AudioBinding {
+    async fn write_rtp(&self, packet: &mut RtpPacket) -> Result<usize> {
+        if let Some(mid) = self.context.mid()
+            && let Some(extension) = self
                 .context
                 .header_extensions()
                 .iter()
@@ -792,11 +1054,18 @@ impl DtmfEvent {
                 bytes::Bytes::copy_from_slice(mid.as_bytes()),
             )?;
         }
-        Ok(packet)
+        Ok(self.context.write_stream().write_rtp(packet).await?)
     }
 }
 
 impl MediaPlayer {
+    fn audio_codec(&self) -> Result<AudioCodec> {
+        self.track
+            .negotiation()
+            .map(|negotiation| negotiation.primary.codec)
+            .context("the audio codec has not been negotiated")
+    }
+
     pub fn with_rtp_lead_in(mut self, frames: usize) -> Self {
         self.lead_in_frames = frames;
         self
@@ -806,7 +1075,8 @@ impl MediaPlayer {
         if pcm.is_empty() {
             return Ok(());
         }
-        self.play_frames(stream::iter(pcm.chunks(FRAME_SAMPLES)), |_| {})
+        let frame_samples = self.audio_codec()?.pcm_rate() as usize / 50;
+        self.play_frames(stream::iter(pcm.chunks(frame_samples)), |_| {})
             .await
     }
 
@@ -821,14 +1091,11 @@ impl MediaPlayer {
             (1..=32).contains(&sequence.len()),
             "DTMF needs 1 to 32 digits"
         );
-        let binding = self
-            .track
+        let binding = self.track.binding()?;
+        let dtmf = binding
             .dtmf
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        let binding = binding
             .as_ref()
-            .context("SIP peer did not negotiate telephone-event/8000")?;
+            .context("SIP peer did not negotiate a compatible telephone-event clock")?;
         let codes = sequence
             .chars()
             .map(|digit| {
@@ -837,7 +1104,7 @@ impl MediaPlayer {
                     rsipstack::sip::event_packages::dtmf_char_code(digit.encode_utf8(&mut text))
                         .context("DTMF accepts 0-9, *, # and A-D")?;
                 ensure!(
-                    binding.events & (1 << code) != 0,
+                    dtmf.events & (1 << code) != 0,
                     "SIP peer does not support DTMF {digit}"
                 );
                 Ok(code)
@@ -854,17 +1121,18 @@ impl MediaPlayer {
         pcm: mpsc::Receiver<Vec<i16>>,
         on_first_audio: impl FnOnce(usize),
     ) -> Result<()> {
+        let frame_samples = self.audio_codec()?.pcm_rate() as usize / 50;
         let frames = stream::unfold(
             (pcm, Vec::new().into_iter()),
-            |(mut pcm, mut pending)| async {
-                let mut frame = [0; FRAME_SAMPLES];
+            move |(mut pcm, mut pending)| async move {
+                let mut frame = [0; MAX_FRAME_SAMPLES];
                 let mut filled = 0;
-                while filled < frame.len() {
+                while filled < frame_samples {
                     if pending.len() == 0 {
                         let Some(chunk) = pcm.recv().await else { break };
                         pending = chunk.into_iter();
                     }
-                    for sample in pending.by_ref().take(frame.len() - filled) {
+                    for sample in pending.by_ref().take(frame_samples - filled) {
                         frame[filled] = sample;
                         filled += 1;
                     }
@@ -880,6 +1148,12 @@ impl MediaPlayer {
         S: Stream,
         S::Item: AsRef<[i16]>,
     {
+        let binding = self.track.binding()?;
+        let codec = binding.voice.codec;
+        let ssrc = binding.context.ssrc();
+        let frame_samples = codec.pcm_rate() as usize / 50;
+        let rtp_ticks = codec.rtp_rate() / 50;
+        let silence = [0; MAX_FRAME_SAMPLES];
         let mut clock = self.clock.lock().await;
         pin_mut!(frames);
         let mut first = if self.lead_in_frames == 0 {
@@ -891,11 +1165,12 @@ impl MediaPlayer {
             None
         };
         let start = Instant::now();
-        let mut timestamp = self.ssrc.wrapping_add(
-            (start.duration_since(clock.epoch).as_micros() * PHONE_RATE as u128 / 1_000_000) as u32,
+        let mut timestamp = ssrc.wrapping_add(
+            (start.duration_since(clock.epoch).as_micros() * u128::from(codec.rtp_rate())
+                / 1_000_000) as u32,
         );
-        let payload_type = self.codec.payload_type();
-        let mut encoder = create_encoder(self.codec.codec_type());
+        let payload_type = binding.voice.payload_type;
+        let mut encoder = codec.encoder();
         let mut marker = true;
         let mut dtmf_sequence = Vec::new().into_iter();
         let mut dtmf_event = None;
@@ -913,24 +1188,15 @@ impl MediaPlayer {
                     index: 0,
                 });
             }
-            let (packet, bytes) = if let Some(event) = &mut dtmf_event {
-                let binding = self
-                    .track
-                    .dtmf
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone()
-                    .context("the negotiated DTMF stream closed")?;
+            let mut packet = if let Some(event) = &mut dtmf_event {
                 let packet = event.packet(&binding, clock.sequence)?;
-                // The static voice track would overwrite this packet's payload type.
-                let bytes = binding.context.write_stream().write_rtp(&packet).await?;
                 event.index += 1;
                 if event.index == DTMF_TONE_FRAMES + DTMF_END_PACKETS - 1 {
                     dtmf_event = None;
                     dtmf_gap = true;
                 }
                 marker = true;
-                (packet, bytes)
+                packet
             } else {
                 let packet = RtpPacket {
                     header: Header {
@@ -939,16 +1205,20 @@ impl MediaPlayer {
                         payload_type,
                         sequence_number: clock.sequence,
                         timestamp,
-                        ssrc: self.ssrc,
+                        ssrc,
                         ..Default::default()
                     },
                     payload: encoder.encode(frame).into(),
                 };
-                let bytes = self.track.voice.write_rtp(&packet).await?;
                 marker = false;
                 dtmf_gap = false;
-                (packet, bytes)
+                packet
             };
+            ensure!(
+                !packet.payload.is_empty(),
+                "could not encode an audio frame"
+            );
+            let bytes = binding.write_rtp(&mut packet).await?;
             ensure!(bytes != 0, "the WebRTC audio track has no active transport");
             for observer in self
                 .observers
@@ -960,7 +1230,7 @@ impl MediaPlayer {
                 observer.on_send_complete(packet.header.payload_type);
             }
             clock.sequence = clock.sequence.wrapping_add(1);
-            timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
+            timestamp = timestamp.wrapping_add(rtp_ticks);
             // Stay on the 20 ms grid while limiting catch-up after a late wake.
             Ok((scheduled_at + FRAME_DURATION).max(Instant::now() + MIN_FRAME_SPACING))
         };
@@ -982,7 +1252,7 @@ impl MediaPlayer {
                 if lead_sent >= self.lead_in_frames && first.is_some() {
                     break;
                 }
-                send_at = send(&[0; FRAME_SAMPLES], send_at).await?;
+                send_at = send(&silence[..frame_samples], send_at).await?;
                 lead_sent += 1;
             }
         } else {
@@ -992,10 +1262,11 @@ impl MediaPlayer {
         on_first_audio(lead_sent);
         let mut chunk = first;
         while let Some(samples) = chunk {
-            let mut frame = [0; FRAME_SAMPLES];
+            let mut frame = [0; MAX_FRAME_SAMPLES];
             let samples = samples.as_ref();
+            let samples = &samples[..samples.len().min(frame_samples)];
             frame[..samples.len()].copy_from_slice(samples);
-            send_at = send(&frame, send_at).await?;
+            send_at = send(&frame[..frame_samples], send_at).await?;
             chunk = self.next_frame(&mut frames).await?;
             self.wait_tick(send_at).await?;
         }
@@ -1042,15 +1313,94 @@ async fn wait_rtp_deadline(deadline: Instant) -> Result<()> {
     Ok(())
 }
 
+enum ReceiveDecoder {
+    G711 {
+        decoder: Box<dyn Decoder>,
+        previous: Option<i16>,
+    },
+    Opus {
+        decoder: Box<opus_rs::OpusDecoder>,
+        samples: Vec<f32>,
+    },
+}
+
+impl ReceiveDecoder {
+    fn new(codec: AudioCodec, pcm_rate: u32) -> Result<Self> {
+        let decoder = match codec {
+            AudioCodec::Pcmu => create_decoder(CodecType::PCMU),
+            AudioCodec::Pcma => create_decoder(CodecType::PCMA),
+            AudioCodec::Opus => {
+                let decoder =
+                    opus_rs::OpusDecoder::new(pcm_rate as i32, 1).map_err(anyhow::Error::msg)?;
+                let sample_capacity = pcm_rate as usize * MAX_OPUS_PACKET_MS / 1_000;
+                return Ok(Self::Opus {
+                    decoder: Box::new(decoder),
+                    samples: vec![0.0; sample_capacity],
+                });
+            }
+        };
+        Ok(Self::G711 {
+            decoder,
+            previous: None,
+        })
+    }
+
+    fn decode(&mut self, payload: &[u8], pcm_rate: u32) -> Option<Vec<i16>> {
+        match self {
+            Self::Opus { decoder, samples } => {
+                // A mono decoder handles both mono and stereo Opus packets.
+                let count = decoder.decode(payload, samples.len(), samples).ok()?;
+                Some(
+                    samples[..count]
+                        .iter()
+                        .map(|sample| (sample * 32_768.0).round() as i16)
+                        .collect(),
+                )
+            }
+            Self::G711 { decoder, previous } => {
+                let decoded = decoder.decode(payload);
+                if decoder.sample_rate() == pcm_rate {
+                    return Some(decoded);
+                }
+                // Normalize alternate G.711 to the selected 16 kHz PCM port,
+                // preserving the interpolation state across packets.
+                let mut wideband = Vec::with_capacity(decoded.len() * 2);
+                for sample in decoded {
+                    let before = previous.replace(sample).unwrap_or(sample);
+                    wideband.push(((i32::from(before) + i32::from(sample)) / 2) as i16);
+                    wideband.push(sample);
+                }
+                Some(wideband)
+            }
+        }
+    }
+}
+
 async fn receive_pcm(
     track: Arc<TrackRemote>,
     stop: CancellationToken,
     pcm: mpsc::Sender<Vec<i16>>,
-    codec: AudioCodec,
+    negotiation: AudioNegotiation,
     observers: RtpObservers,
 ) {
-    let payload_type = codec.payload_type();
-    let mut decoder = create_decoder(codec.codec_type());
+    let pcm_rate = negotiation.primary.codec.pcm_rate();
+    let decoders = negotiation
+        .receive
+        .into_iter()
+        .map(|payload| {
+            Ok((
+                payload.payload_type,
+                ReceiveDecoder::new(payload.codec, pcm_rate)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>();
+    let mut decoders = match decoders {
+        Ok(decoders) => decoders,
+        Err(error) => {
+            log::error!("could not initialize audio decoder: {error:#}");
+            return;
+        }
+    };
     let mut buffer = [0; 1500];
     loop {
         let packet = tokio::select! {
@@ -1067,8 +1417,14 @@ async fn receive_pcm(
         {
             observer.on_ingress(&packet);
         }
-        if packet.header.payload_type == payload_type && !packet.payload.is_empty() {
-            match pcm.try_send(decoder.decode(&packet.payload)) {
+        if !packet.payload.is_empty()
+            && let Some((_, decoder)) = decoders
+                .iter_mut()
+                .find(|(pt, _)| *pt == packet.header.payload_type)
+            && let Some(decoded) = decoder.decode(&packet.payload, pcm_rate)
+            && !decoded.is_empty()
+        {
+            match pcm.try_send(decoded) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
                 Err(mpsc::error::TrySendError::Closed(_)) => return,
             }

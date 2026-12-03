@@ -146,7 +146,7 @@ async fn dial(
 ) -> Result<()> {
     events.publish(State::Dialing);
     let setup = async {
-        let media = Media::new(&config.ice_servers, config.audio_codec).await?;
+        let media = Media::with_codecs(&config.ice_servers, config.codec_preferences()?).await?;
         client
             .dial_with_ringback(destination, media, || events.publish(State::Ringback))
             .await
@@ -169,7 +169,7 @@ async fn handle_offer(
         return offer.reject();
     }
     let setup = async move {
-        let media = Media::new(&config.ice_servers, config.audio_codec).await?;
+        let media = Media::with_codecs(&config.ice_servers, config.codec_preferences()?).await?;
         offer.answer(media).await
     };
     connect_and_run(setup, controls, call).await
@@ -204,7 +204,9 @@ async fn run_media(
     if call.has_ended() {
         return Ok(());
     }
-    let mut headset = Headset::open()?;
+    let codec = call.media.audio_codec()?;
+    let sample_rate = call.media.pcm_sample_rate()?;
+    let mut headset = Headset::open_at(sample_rate)?;
     let microphone = headset
         .take_microphone()
         .context("missing microphone stream")?;
@@ -212,6 +214,7 @@ async fn run_media(
     let mut remote = call.media.take_pcm()?;
     let player = call.media.player();
     let mut transmit = std::pin::pin!(player.play_stream(microphone));
+    println!("Audio codec {codec:?}, PCM {sample_rate} Hz mono");
     events.publish(State::Connected);
 
     loop {

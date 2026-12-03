@@ -22,6 +22,10 @@ Kopiere `config.example.json` nach `config.local.json`. Trage den WSS-Endpunkt u
 
 Mit `sip.ca_pem` kann eine zusätzliche Zertifizierungsstelle hinterlegt werden. Mit `sip.system_tls: true` wird der Zertifikatsspeicher des Systems verwendet. Wenn euer Endpunkt STUN oder TURN erfordert, trage die Server in `ice_servers` ein. Die Zugangsdaten liest der Client aus den Umgebungsvariablen `SIP_PASSWORD` und bei authentifiziertem TURN aus `SIP_TURN_PASSWORD`.
 
+`audio_codecs` legt die Reihenfolge der angebotenen Sprachcodecs fest. Standardmäßig bietet der Client Opus vor PCMU und PCMA an. Mit `"audio_codec": "PCMU"` kannst du wie bisher einen einzelnen Codec fest einstellen. Der Client zeigt den ausgehandelten Codec beim Verbindungsaufbau an.
+
+Opus verwendet an der Audio-Schnittstelle 16 kHz PCM in Mono bei 48 kHz RTP-Takt. PCMU und PCMA verwenden jeweils 8 kHz für PCM und RTP. Der Client sendet in 20-ms-Paketen und kann Opus-Pakete bis zu 120 ms empfangen. Bei ausgehenden Anrufen verwendet er den ersten unterstützten Sprachcodec aus der SDP-Antwort. Die Gegenstelle muss dabei die angebotenen RTP-Payload-Typen für Sprache beibehalten.
+
 ## Unter Ubuntu
 
 Vorausgesetzt sind aktuelles Rust sowie ein C-Compiler und die Entwicklungsbibliotheken für ALSA und OpenSSL.
@@ -38,7 +42,7 @@ unset SIP_PASSWORD
 
 Die Konsole akzeptiert `dial NUMMER`, `answer`, `hangup` und `quit`. Rufnummern können aus drei bis zwanzig Ziffern mit einem optionalen führenden Plus bestehen. Das Headset muss vor dem Gespräch als Standardgerät für Ein- und Ausgabe ausgewählt sein.
 
-Während eines verbundenen Gesprächs kannst du `0` bis `9`, `*` und `#` als DTMF senden. Gib zum Beispiel `#` oder `dtmf 123#` ein und drücke Enter. Die Gegenstelle muss dafür `telephone-event/8000` per SDP aushandeln.
+Während eines verbundenen Gesprächs kannst du `0` bis `9`, `*` und `#` als DTMF senden. Gib zum Beispiel `#` oder `dtmf 123#` ein und drücke Enter. Die Gegenstelle muss `telephone-event` mit einem zum Sprachcodec passenden RTP-Takt aushandeln.
 
 Für einen einzelnen Anruf bei einem WSS-Anbieter mit Gastzugang kann der Client direkt mit `--guest SIP_URI` gestartet werden. Beispiel für eine eigene lokale Testgegenstelle:
 

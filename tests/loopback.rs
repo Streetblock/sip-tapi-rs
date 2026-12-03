@@ -7,11 +7,11 @@ use rsipstack::dialog::authenticate::verify_digest;
 use rsipstack::sip::{Header, Headers, Method, Request, Response, SipMessage, StatusCode, typed};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use sip_tapi_rs::config::{AudioCodec, SipConfig};
-use sip_tapi_rs::media::{Media, RtpObserver, RtpPacket};
+use sip_tapi_rs::media::{Media, PeerConnectionState, RtpObserver, RtpPacket};
 use sip_tapi_rs::sip::{Call, SipClient};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -19,6 +19,19 @@ use tokio_rustls::server::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request as Upgrade, Response as Upgraded};
 use tokio_tungstenite::tungstenite::http::header::{ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use webrtc::api::APIBuilder;
+use webrtc::api::media_engine::MediaEngine;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtp::header::Header as RtpHeader;
+use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+use webrtc::track::track_local::TrackLocalWriter;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
 const PASSWORD: &str = "loopback-secret";
 const NONCE: &str = "local-loopback-nonce";
@@ -38,6 +51,28 @@ struct Pair {
 
 impl Pair {
     async fn connect(codec: AudioCodec, guest_caller: bool) -> Result<Self> {
+        Self::connect_media(
+            Media::new(&[], codec).await?,
+            Media::new(&[], codec).await?,
+            guest_caller,
+        )
+        .await
+    }
+
+    async fn connect_with_codecs(alice: &[AudioCodec], bob: &[AudioCodec]) -> Result<Self> {
+        Self::connect_media(
+            Media::with_codecs(&[], alice).await?,
+            Media::with_codecs(&[], bob).await?,
+            false,
+        )
+        .await
+    }
+
+    async fn connect_media(
+        alice_media: Media,
+        bob_media: Media,
+        guest_caller: bool,
+    ) -> Result<Self> {
         let (config, cert_files, proxy) = proxy().await?;
         let bob_config = SipConfig {
             address: "sip:bob@example.invalid".into(),
@@ -56,8 +91,8 @@ impl Pair {
             SipClient::connect(&bob_config, PASSWORD.into(), true),
         )?;
         let (alice_call, bob_call) = tokio::try_join!(
-            alice.dial("sip:bob@example.invalid", Media::new(&[], codec).await?),
-            bob.answer_next(Media::new(&[], codec).await?),
+            alice.dial("sip:bob@example.invalid", alice_media),
+            bob.answer_next(bob_media),
         )?;
         Ok(Self {
             alice,
@@ -71,6 +106,7 @@ impl Pair {
     }
 
     async fn finish(mut self) -> Result<()> {
+        let frame_size = self.alice_call.media.pcm_sample_rate()? as usize / 50;
         self.bob_call.hangup().await?;
         timeout(Duration::from_secs(5), self.alice_call.ended())
             .await
@@ -79,13 +115,9 @@ impl Pair {
             self.alice_call.has_ended(),
             "caller stayed in the dialog after BYE"
         );
+        let silence = vec![0; frame_size];
         ensure!(
-            self.alice_call
-                .media
-                .player()
-                .play(&[0; 160])
-                .await
-                .is_err(),
+            self.alice_call.media.player().play(&silence).await.is_err(),
             "audio stayed open after remote hangup"
         );
         tokio::try_join!(self.alice.close(), self.bob.close())?;
@@ -203,6 +235,176 @@ async fn wss_digest_calls_and_two_way_g711() -> Result<()> {
         .await
         .with_context(|| format!("{codec:?} loopback timed out"))??;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wss_prefers_opus_and_passes_two_way_16khz_pcm() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let codecs = [AudioCodec::Opus, AudioCodec::Pcma, AudioCodec::Pcmu];
+        let mut pair = Pair::connect_with_codecs(&codecs, &codecs).await?;
+        for media in [&pair.alice_call.media, &pair.bob_call.media] {
+            assert!(matches!(media.audio_codec()?, AudioCodec::Opus));
+            assert_eq!(media.pcm_sample_rate()?, 16_000);
+        }
+
+        let alice_player = pair.alice_call.media.player();
+        let bob_player = pair.bob_call.media.player();
+        let mut alice_audio = pair.alice_call.media.take_pcm()?;
+        let mut bob_audio = pair.bob_call.media.take_pcm()?;
+        let from_alice = opus_test_tone(300.0);
+        let from_bob = opus_test_tone(700.0);
+        tokio::try_join!(
+            alice_player.play(&from_alice),
+            bob_player.play(&from_bob),
+            check_opus_tone(&mut alice_audio, 700.0, 300.0),
+            check_opus_tone(&mut bob_audio, 300.0, 700.0),
+        )?;
+        pair.finish().await
+    })
+    .await
+    .context("Opus WSS loopback timed out")?
+}
+
+#[tokio::test]
+async fn wss_uses_g711_when_the_answerer_only_offers_or_prefers_it() -> Result<()> {
+    let codecs = [AudioCodec::Opus, AudioCodec::Pcma, AudioCodec::Pcmu];
+    for bob_codecs in [&codecs[1..2], &[AudioCodec::Pcma, AudioCodec::Opus]] {
+        timeout(TEST_DEADLINE, async {
+            let mut pair = Pair::connect_with_codecs(&codecs, bob_codecs).await?;
+            for media in [&pair.alice_call.media, &pair.bob_call.media] {
+                assert!(matches!(media.audio_codec()?, AudioCodec::Pcma));
+                assert_eq!(media.pcm_sample_rate()?, 8_000);
+            }
+
+            let alice_player = pair.alice_call.media.player();
+            let bob_player = pair.bob_call.media.player();
+            let mut alice_audio = pair.alice_call.media.take_pcm()?;
+            let mut bob_audio = pair.bob_call.media.take_pcm()?;
+            let (played_a, played_b, heard_a, heard_b) = tokio::join!(
+                alice_player.play(&[3_000; 640]),
+                bob_player.play(&[-5_000; 640]),
+                alice_audio.recv(),
+                bob_audio.recv(),
+            );
+            played_a?;
+            played_b?;
+            check_samples(heard_a.context("no fallback audio from Bob")?, -5_000);
+            check_samples(heard_b.context("no fallback audio from Alice")?, 3_000);
+            pair.finish().await
+        })
+        .await
+        .with_context(|| format!("G.711 fallback WSS timed out for {bob_codecs:?}"))??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_answer_prefers_its_first_codec_and_cannot_remap_voice() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let caller = Media::with_codecs(&[], &[AudioCodec::Opus, AudioCodec::Pcma]).await?;
+        let offer = caller.offer().await?;
+        let mut engine = MediaEngine::default();
+        engine.register_default_codecs()?;
+        let answerer = APIBuilder::new()
+            .with_media_engine(engine)
+            .build()
+            .new_peer_connection(RTCConfiguration::default())
+            .await?;
+        answerer
+            .set_remote_description(RTCSessionDescription::offer(offer)?)
+            .await?;
+        let answer = answerer.create_answer(None).await?;
+        let mut gathered = answerer.gathering_complete_promise().await;
+        answerer.set_local_description(answer).await?;
+        gathered.recv().await;
+        let mut answer = answerer
+            .local_description()
+            .await
+            .context("missing external SDP answer")?
+            .unmarshal()?;
+        let audio = answer
+            .media_descriptions
+            .first_mut()
+            .context("missing audio")?;
+        assert!(audio.media_name.formats.iter().any(|pt| pt == "8"));
+        assert!(audio.media_name.formats.iter().any(|pt| pt == "111"));
+        audio.media_name.formats.sort_by_key(|pt| pt != "8");
+
+        let mut remapped = answer.clone();
+        let audio = &mut remapped.media_descriptions[0];
+        for pt in &mut audio.media_name.formats {
+            if pt == "111" {
+                *pt = "110".into();
+            }
+        }
+        for parameter in audio
+            .attributes
+            .iter_mut()
+            .filter_map(|attr| attr.value.as_mut())
+        {
+            if let Some(value) = parameter.strip_prefix("111 ") {
+                *parameter = format!("110 {value}");
+            }
+        }
+        let error = caller
+            .apply_answer(&remapped.marshal())
+            .await
+            .expect_err("accepted an asymmetric voice payload type");
+        assert!(format!("{error:#}").contains("remapped opus from RTP payload type 111 to 110"));
+
+        caller.apply_answer(&answer.marshal()).await?;
+        assert_eq!(caller.audio_codec()?, AudioCodec::Pcma);
+        assert_eq!(caller.pcm_sample_rate()?, 8_000);
+        answerer.close().await?;
+        Ok(())
+    })
+    .await
+    .context("external codec negotiation test timed out")?
+}
+
+fn opus_test_tone(hertz: f64) -> Vec<i16> {
+    (0..320 * 12)
+        .map(|index| (7_000.0 * tone_phase(index, hertz).sin()) as i16)
+        .collect()
+}
+
+fn tone_phase(index: usize, hertz: f64) -> f64 {
+    std::f64::consts::TAU * hertz * index as f64 / 16_000.0
+}
+
+async fn check_opus_tone(
+    audio: &mut mpsc::Receiver<Vec<i16>>,
+    expected: f64,
+    other: f64,
+) -> Result<()> {
+    for _ in 0..3 {
+        assert_eq!(
+            audio.recv().await.context("missing Opus PCM frame")?.len(),
+            320
+        );
+    }
+    let frame = audio.recv().await.context("missing Opus tone frame")?;
+    assert_eq!(frame.len(), 320);
+
+    // Test the tone without imposing an exact phase or G.711-style sample error bound.
+    let tone_power = |hertz| {
+        let (in_phase, quadrature) =
+            frame
+                .iter()
+                .enumerate()
+                .fold((0.0, 0.0), |(i, q), (index, sample)| {
+                    let phase = tone_phase(index, hertz);
+                    let sample = f64::from(*sample);
+                    (i + sample * phase.cos(), q + sample * phase.sin())
+                });
+        in_phase.powi(2) + quadrature.powi(2)
+    };
+    let wanted = tone_power(expected);
+    assert!(
+        wanted > 1e10 && wanted > 4.0 * tone_power(other),
+        "missing {expected} Hz tone"
+    );
     Ok(())
 }
 
@@ -450,6 +652,251 @@ async fn in_call_dtmf_preserves_the_audio_rtp_stream() -> Result<()> {
     })
     .await
     .context("in-call DTMF loopback timed out")?
+}
+
+#[tokio::test]
+async fn opus_dtmf_uses_the_peer_payload_and_48khz_timing() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        const OPUS_PAYLOAD: u8 = 110;
+        const EVENT_PAYLOAD: u8 = 117;
+        let (peer, mut packets) = opus_offerer(OPUS_PAYLOAD, EVENT_PAYLOAD, 48_000).await?;
+        let media = answer_opus_peer(&peer).await?;
+        let player = media.player();
+        let voice = vec![2_000; 320 * 30];
+        let observe = async {
+            let first = packets.recv().await.context("missing first Opus packet")?;
+            let mut last_voice = packets.recv().await.context("missing next Opus packet")?;
+            assert_eq!(first.header.payload_type, OPUS_PAYLOAD);
+            assert_eq!(last_voice.header.payload_type, OPUS_PAYLOAD);
+            assert_eq!(
+                last_voice
+                    .header
+                    .timestamp
+                    .wrapping_sub(first.header.timestamp),
+                960
+            );
+            player.queue_dtmf("#")?;
+
+            let mut last_sequence = last_voice.header.sequence_number;
+            let mut durations = Vec::new();
+            let mut end_packets = 0;
+            let mut event_timestamp = None;
+            loop {
+                let packet = packets.recv().await.context("missing Opus or DTMF RTP")?;
+                assert_eq!(packet.header.ssrc, first.header.ssrc);
+                assert_eq!(packet.header.sequence_number, last_sequence.wrapping_add(1));
+                last_sequence = packet.header.sequence_number;
+                if packet.header.payload_type == OPUS_PAYLOAD {
+                    if let Some(timestamp) = event_timestamp {
+                        assert_eq!(
+                            packet.header.timestamp.wrapping_sub(timestamp),
+                            960 * durations.len() as u32,
+                        );
+                        break;
+                    }
+                    last_voice = packet;
+                    continue;
+                }
+
+                assert_eq!(packet.header.payload_type, EVENT_PAYLOAD);
+                assert_eq!(packet.payload.len(), 4);
+                assert_eq!(packet.payload[0], 11, "expected the # event");
+                assert_eq!(packet.header.marker, event_timestamp.is_none());
+                let timestamp =
+                    event_timestamp.get_or_insert(last_voice.header.timestamp.wrapping_add(960));
+                assert_eq!(packet.header.timestamp, *timestamp);
+                let duration = u16::from_be_bytes([packet.payload[2], packet.payload[3]]);
+                durations.push(duration);
+                if packet.payload[1] & 0x80 != 0 {
+                    assert_eq!(duration, 4_800);
+                    end_packets += 1;
+                }
+            }
+            assert_eq!(durations, [960, 1_920, 2_880, 3_840, 4_800, 4_800, 4_800]);
+            assert_eq!(end_packets, 3);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(player.play(&voice), observe)?;
+        peer.close().await?;
+        Ok(())
+    })
+    .await
+    .context("Opus DTMF peer test timed out")?
+}
+
+#[tokio::test]
+async fn opus_rejects_dtmf_if_only_8khz_events_were_offered() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (peer, _packets) = opus_offerer(110, 117, 8_000).await?;
+        let media = answer_opus_peer(&peer).await?;
+        assert!(media.player().queue_dtmf("#").is_err());
+        peer.close().await?;
+        Ok(())
+    })
+    .await
+    .context("Opus DTMF 8-kHz negotiation test timed out")?
+}
+
+#[tokio::test]
+async fn opus_receives_40_and_60ms_packets_from_an_external_peer() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let capability = RTCRtpCodecCapability {
+            mime_type: "audio/opus".into(),
+            clock_rate: 48_000,
+            channels: 2,
+            ..Default::default()
+        };
+        let mut engine = MediaEngine::default();
+        engine.register_codec(
+            RTCRtpCodecParameters {
+                capability: capability.clone(),
+                payload_type: 110,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )?;
+        let peer = APIBuilder::new()
+            .with_media_engine(engine)
+            .build()
+            .new_peer_connection(RTCConfiguration::default())
+            .await?;
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            capability,
+            "long-opus".into(),
+            "phone".into(),
+        ));
+        peer.add_track(track.clone()).await?;
+        let mut media = answer_opus_peer(&peer).await?;
+        let mut pcm = media.take_pcm()?;
+
+        let mut encoder = opus_rs::OpusEncoder::new(16_000, 1, opus_rs::Application::Voip)
+            .map_err(anyhow::Error::msg)?;
+        let source = opus_test_tone(300.0);
+        let mut timestamp = 10_000;
+        for (index, duration_ms) in [40, 60].into_iter().enumerate() {
+            let samples = 16 * duration_ms;
+            let mut encoded = vec![0; 1_275];
+            let count = encoder
+                .encode_i16(&source[..samples], samples, &mut encoded)
+                .map_err(anyhow::Error::msg)?;
+            encoded.truncate(count);
+            assert!(!encoded.is_empty());
+            let written = track
+                .write_rtp(&RtpPacket {
+                    header: RtpHeader {
+                        version: 2,
+                        marker: index == 0,
+                        payload_type: 110,
+                        sequence_number: 300 + index as u16,
+                        timestamp,
+                        ..Default::default()
+                    },
+                    payload: encoded.into(),
+                })
+                .await?;
+            assert_ne!(written, 0);
+
+            let decoded = timeout(Duration::from_secs(3), pcm.recv())
+                .await
+                .with_context(|| format!("no decoded PCM for {duration_ms}-ms Opus RTP"))?
+                .context("receiver ended instead of decoding Opus")?;
+            assert_eq!(decoded.len(), samples);
+            assert!(decoded.iter().any(|sample| sample.unsigned_abs() > 500));
+            timestamp += 48 * duration_ms as u32;
+        }
+        peer.close().await?;
+        Ok(())
+    })
+    .await
+    .context("long Opus packet test timed out")?
+}
+
+async fn opus_offerer(
+    opus_payload: u8,
+    event_payload: u8,
+    event_rate: u32,
+) -> Result<(RTCPeerConnection, mpsc::UnboundedReceiver<RtpPacket>)> {
+    let mut engine = MediaEngine::default();
+    for (name, payload_type, clock_rate, channels, fmtp) in [
+        ("audio/opus", opus_payload, 48_000, 2, ""),
+        (
+            "audio/telephone-event",
+            event_payload,
+            event_rate,
+            0,
+            "0-15",
+        ),
+    ] {
+        engine.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: name.into(),
+                    clock_rate,
+                    channels,
+                    sdp_fmtp_line: fmtp.into(),
+                    ..Default::default()
+                },
+                payload_type,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )?;
+    }
+
+    let peer = APIBuilder::new()
+        .with_media_engine(engine)
+        .build()
+        .new_peer_connection(RTCConfiguration::default())
+        .await?;
+    peer.add_transceiver_from_kind(
+        RTPCodecType::Audio,
+        Some(RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Recvonly,
+            send_encodings: vec![],
+        }),
+    )
+    .await?;
+
+    let (sender, packets) = mpsc::unbounded_channel();
+    peer.on_track(Box::new(move |track, _, _| {
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            while let Ok((packet, _)) = track.read_rtp().await {
+                if sender.send(packet).is_err() {
+                    break;
+                }
+            }
+        });
+        Box::pin(async {})
+    }));
+    Ok((peer, packets))
+}
+
+async fn answer_opus_peer(offerer: &RTCPeerConnection) -> Result<Media> {
+    let (state_tx, mut state) = watch::channel(offerer.connection_state());
+    offerer.on_peer_connection_state_change(Box::new(move |state| {
+        state_tx.send_replace(state);
+        Box::pin(async {})
+    }));
+    let offer = offerer.create_offer(None).await?;
+    let mut gathered = offerer.gathering_complete_promise().await;
+    offerer.set_local_description(offer).await?;
+    gathered.recv().await;
+    let offer = offerer
+        .local_description()
+        .await
+        .context("missing peer offer")?;
+
+    let media = Media::with_codecs(&[], &[AudioCodec::Opus]).await?;
+    let answer = media.answer(&offer.sdp).await?;
+    offerer
+        .set_remote_description(RTCSessionDescription::answer(answer)?)
+        .await?;
+    media.wait_connected().await?;
+    state
+        .wait_for(|state| *state == PeerConnectionState::Connected)
+        .await?;
+    Ok(media)
 }
 
 async fn check_rtp_lead_in(audio: &mut mpsc::Receiver<Vec<i16>>, frames: usize) -> Result<()> {

@@ -1,14 +1,14 @@
-//! Headset input and output for the softphone's 8 kHz mono PCM stream.
+//! Headset input and output for the softphone's mono PCM stream.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use tokio::sync::mpsc;
 
 use crate::media::PHONE_RATE;
 
-const VOICE_RATE: u32 = PHONE_RATE as u32;
-const FRAME_SAMPLES: usize = PHONE_RATE / 50;
+const DEFAULT_SAMPLE_RATE: u32 = PHONE_RATE as u32;
+const FRAMES_PER_SECOND: u32 = 50;
 const QUEUE_FRAMES: usize = 6;
 const PLAYBACK_PREFILL: usize = 2;
 
@@ -21,8 +21,17 @@ pub struct Headset {
 }
 
 impl Headset {
-    /// Start capture and playback on the current system defaults.
+    /// Start capture and playback at 8 kHz on the current system defaults.
     pub fn open() -> Result<Self> {
+        Self::open_at(DEFAULT_SAMPLE_RATE)
+    }
+
+    /// Start capture and playback with mono PCM at 8 kHz or 16 kHz.
+    pub fn open_at(sample_rate: u32) -> Result<Self> {
+        ensure!(
+            matches!(sample_rate, DEFAULT_SAMPLE_RATE | 16_000),
+            "Nicht unterstützte PCM-Abtastrate: {sample_rate} Hz"
+        );
         let host = cpal::default_host();
         let input = host
             .default_input_device()
@@ -49,12 +58,14 @@ impl Headset {
             &output,
             &output_info.config(),
             output_info.sample_format(),
+            sample_rate,
             speaker_rx,
         )?;
         let input = open_input(
             &input,
             &input_info.config(),
             input_info.sample_format(),
+            sample_rate,
             mic_tx,
         )?;
         output.play().context("Lautsprecherstart fehlgeschlagen")?;
@@ -67,12 +78,12 @@ impl Headset {
         })
     }
 
-    /// Receive 20 ms frames, each containing 160 samples at 8 kHz.
+    /// Receive 20 ms frames at the configured PCM sample rate.
     pub fn take_microphone(&mut self) -> Option<mpsc::Receiver<Vec<i16>>> {
         self.microphone.take()
     }
 
-    /// Queue decoded 8 kHz mono samples with `try_send` to bound playback delay.
+    /// Queue decoded mono PCM at the configured rate with `try_send`.
     pub fn speaker(&self) -> mpsc::Sender<Vec<i16>> {
         self.speaker.clone()
     }
@@ -82,13 +93,14 @@ fn open_input(
     device: &cpal::Device,
     config: &StreamConfig,
     format: SampleFormat,
+    sample_rate: u32,
     microphone: mpsc::Sender<Vec<i16>>,
 ) -> Result<cpal::Stream> {
     match format {
-        SampleFormat::F32 => input_stream::<f32>(device, config, microphone),
-        SampleFormat::I16 => input_stream::<i16>(device, config, microphone),
-        SampleFormat::I32 => input_stream::<i32>(device, config, microphone),
-        SampleFormat::U16 => input_stream::<u16>(device, config, microphone),
+        SampleFormat::F32 => input_stream::<f32>(device, config, sample_rate, microphone),
+        SampleFormat::I16 => input_stream::<i16>(device, config, sample_rate, microphone),
+        SampleFormat::I32 => input_stream::<i32>(device, config, sample_rate, microphone),
+        SampleFormat::U16 => input_stream::<u16>(device, config, sample_rate, microphone),
         _ => bail!("Nicht unterstütztes Mikrofonformat: {format:?}"),
     }
 }
@@ -96,6 +108,7 @@ fn open_input(
 fn input_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
+    sample_rate: u32,
     microphone: mpsc::Sender<Vec<i16>>,
 ) -> Result<cpal::Stream>
 where
@@ -103,8 +116,8 @@ where
     f32: FromSample<T>,
 {
     let channels = usize::from(config.channels);
-    let mut resampler = CaptureRate::new(config.sample_rate.0);
-    let mut frame = [0i16; FRAME_SAMPLES];
+    let mut resampler = CaptureRate::new(config.sample_rate.0, sample_rate);
+    let mut frame = vec![0i16; (sample_rate / FRAMES_PER_SECOND) as usize];
     let mut used = 0;
     device
         .build_input_stream(
@@ -121,9 +134,9 @@ where
                         // The conversion saturates at the signed PCM limits.
                         frame[used] = (sample * 32_768.0).round() as i16;
                         used += 1;
-                        if used == FRAME_SAMPLES {
+                        if used == frame.len() {
                             if let Ok(permit) = microphone.try_reserve() {
-                                permit.send(frame.to_vec());
+                                permit.send(frame.clone());
                             }
                             used = 0;
                         }
@@ -140,13 +153,14 @@ fn open_output(
     device: &cpal::Device,
     config: &StreamConfig,
     format: SampleFormat,
+    sample_rate: u32,
     receiver: mpsc::Receiver<Vec<i16>>,
 ) -> Result<cpal::Stream> {
     match format {
-        SampleFormat::F32 => output_stream::<f32>(device, config, receiver),
-        SampleFormat::I16 => output_stream::<i16>(device, config, receiver),
-        SampleFormat::I32 => output_stream::<i32>(device, config, receiver),
-        SampleFormat::U16 => output_stream::<u16>(device, config, receiver),
+        SampleFormat::F32 => output_stream::<f32>(device, config, sample_rate, receiver),
+        SampleFormat::I16 => output_stream::<i16>(device, config, sample_rate, receiver),
+        SampleFormat::I32 => output_stream::<i32>(device, config, sample_rate, receiver),
+        SampleFormat::U16 => output_stream::<u16>(device, config, sample_rate, receiver),
         _ => bail!("Nicht unterstütztes Lautsprecherformat: {format:?}"),
     }
 }
@@ -154,13 +168,14 @@ fn open_output(
 fn output_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
+    sample_rate: u32,
     mut receiver: mpsc::Receiver<Vec<i16>>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
     let channels = usize::from(config.channels);
-    let mut resampler = PlaybackRate::new(config.sample_rate.0);
+    let mut resampler = PlaybackRate::new(sample_rate, config.sample_rate.0);
     let mut queued = Vec::new().into_iter();
     let mut buffering = true;
     device
@@ -200,21 +215,23 @@ where
 /// samples rather than dropping all but one sample in each interval.
 struct CaptureRate {
     input_rate: u32,
+    output_rate: u32,
     remaining: u32,
     weighted_sum: f64,
 }
 
 impl CaptureRate {
-    fn new(input_rate: u32) -> Self {
+    fn new(input_rate: u32, output_rate: u32) -> Self {
         Self {
             input_rate,
+            output_rate,
             remaining: input_rate,
             weighted_sum: 0.0,
         }
     }
 
     fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
-        let mut available = VOICE_RATE;
+        let mut available = self.output_rate;
         while available > 0 {
             let overlap = available.min(self.remaining);
             self.weighted_sum += f64::from(sample) * f64::from(overlap);
@@ -230,6 +247,7 @@ impl CaptureRate {
 }
 
 struct PlaybackRate {
+    input_rate: u64,
     output_rate: u64,
     phase: u64,
     current: f32,
@@ -237,8 +255,9 @@ struct PlaybackRate {
 }
 
 impl PlaybackRate {
-    fn new(output_rate: u32) -> Self {
+    fn new(input_rate: u32, output_rate: u32) -> Self {
         Self {
+            input_rate: u64::from(input_rate),
             output_rate: u64::from(output_rate),
             phase: 0,
             current: 0.0,
@@ -249,7 +268,7 @@ impl PlaybackRate {
     fn next(&mut self, next_input: &mut impl FnMut() -> f32) -> f32 {
         let fraction = self.phase as f32 / self.output_rate as f32;
         let value = self.current + (self.next - self.current) * fraction;
-        self.phase += u64::from(VOICE_RATE);
+        self.phase += self.input_rate;
         while self.phase >= self.output_rate {
             self.phase -= self.output_rate;
             self.current = self.next;
@@ -265,7 +284,7 @@ mod tests {
 
     #[test]
     fn capture_averages_input_at_48_khz() {
-        let mut input = CaptureRate::new(48_000);
+        let mut input = CaptureRate::new(48_000, DEFAULT_SAMPLE_RATE);
         let mut output = Vec::new();
         for sample in [-1.0, 0.0, 1.0, -1.0, 0.0, 1.0] {
             input.push(sample, |sample| output.push(sample));
@@ -275,35 +294,41 @@ mod tests {
 
     #[test]
     fn capture_produces_exact_frames_at_fractional_rates() {
-        for rate in [44_100, 48_000] {
-            let mut input = CaptureRate::new(rate);
-            let mut count = 0;
-            for _ in 0..rate {
-                input.push(0.25, |sample| {
-                    assert_eq!(sample, 0.25);
-                    count += 1;
-                });
+        for pcm_rate in [DEFAULT_SAMPLE_RATE, 16_000] {
+            for device_rate in [44_100, 48_000] {
+                let mut input = CaptureRate::new(device_rate, pcm_rate);
+                for _ in 0..FRAMES_PER_SECOND {
+                    let mut count = 0;
+                    for _ in 0..device_rate / FRAMES_PER_SECOND {
+                        input.push(0.25, |sample| {
+                            assert_eq!(sample, 0.25);
+                            count += 1;
+                        });
+                    }
+                    assert_eq!(count, pcm_rate / FRAMES_PER_SECOND);
+                }
             }
-            assert_eq!(count, VOICE_RATE);
         }
     }
 
     #[test]
-    fn playback_uses_8_khz_of_input_for_one_second_of_output() {
-        for rate in [44_100_u32, 48_000] {
-            let mut output = PlaybackRate::new(rate);
-            let mut count = 0;
-            let startup_samples = 2 * rate.div_ceil(VOICE_RATE);
-            for frame in 0..rate {
-                let sample = output.next(&mut || {
-                    count += 1;
-                    0.5
-                });
-                if frame >= startup_samples {
-                    assert_eq!(sample, 0.5);
+    fn playback_consumes_one_second_of_pcm_for_one_second_of_output() {
+        for pcm_rate in [DEFAULT_SAMPLE_RATE, 16_000] {
+            for device_rate in [44_100_u32, 48_000] {
+                let mut output = PlaybackRate::new(pcm_rate, device_rate);
+                let mut count = 0;
+                let startup_samples = 2 * device_rate.div_ceil(pcm_rate);
+                for frame in 0..device_rate {
+                    let sample = output.next(&mut || {
+                        count += 1;
+                        0.5
+                    });
+                    if frame >= startup_samples {
+                        assert_eq!(sample, 0.5);
+                    }
                 }
+                assert_eq!(count, pcm_rate);
             }
-            assert_eq!(count, VOICE_RATE);
         }
     }
 }

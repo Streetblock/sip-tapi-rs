@@ -8,6 +8,6 @@
     "ca_pem": null,
     "system_tls": false
   },
-  "audio_codec": "PCMU",
+  "audio_codecs": ["OPUS", "PCMU", "PCMA"],
   "ice_servers": []
 }
