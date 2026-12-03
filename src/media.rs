@@ -6,7 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use audio_codec::opus::OpusApplication;
 use audio_codec::{
-    CodecType, Decoder, Encoder, create_decoder, create_encoder, create_opus_encoder,
+    BoxedResampler, CodecType, Decoder, Encoder, create_decoder, create_encoder,
+    create_opus_encoder,
 };
 use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -39,16 +40,16 @@ use webrtc::track::track_remote::TrackRemote;
 use crate::config::{AudioCodec, IceServerConfig};
 pub const PHONE_RATE: usize = 8_000;
 
-const OPUS_PCM_RATE: u32 = 16_000;
+const WIDEBAND_PCM_RATE: u32 = 16_000;
 const OPUS_RTP_RATE: u32 = 48_000;
 const MAX_OPUS_PACKET_MS: usize = 120;
-const MAX_FRAME_SAMPLES: usize = OPUS_PCM_RATE as usize / 50;
+const MAX_FRAME_SAMPLES: usize = WIDEBAND_PCM_RATE as usize / 50;
 const FRAME_DURATION: Duration = Duration::from_millis(20);
 const MIN_FRAME_SPACING: Duration = Duration::from_millis(19);
 const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const DTLS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
-const DTMF_NARROWBAND_PT: u8 = 101;
-const DTMF_WIDEBAND_PT: u8 = 126;
+const DTMF_8KHZ_PT: u8 = 101;
+const DTMF_48KHZ_PT: u8 = 126;
 const DTMF_TONE_FRAMES: u8 = 5;
 const DTMF_END_PACKETS: u8 = 3;
 
@@ -57,6 +58,7 @@ impl AudioCodec {
         match self {
             Self::Pcmu => 0,
             Self::Pcma => 8,
+            Self::G722 => 9,
             Self::Opus => 111,
         }
     }
@@ -65,13 +67,14 @@ impl AudioCodec {
         match self {
             Self::Pcmu => "PCMU",
             Self::Pcma => "PCMA",
+            Self::G722 => "G722",
             Self::Opus => "opus",
         }
     }
 
     fn pcm_rate(self) -> u32 {
         match self {
-            Self::Opus => OPUS_PCM_RATE,
+            Self::G722 | Self::Opus => WIDEBAND_PCM_RATE,
             Self::Pcmu | Self::Pcma => PHONE_RATE as u32,
         }
     }
@@ -79,7 +82,7 @@ impl AudioCodec {
     fn rtp_rate(self) -> u32 {
         match self {
             Self::Opus => OPUS_RTP_RATE,
-            Self::Pcmu | Self::Pcma => PHONE_RATE as u32,
+            Self::Pcmu | Self::Pcma | Self::G722 => PHONE_RATE as u32,
         }
     }
 
@@ -87,7 +90,8 @@ impl AudioCodec {
         match self {
             Self::Pcmu => create_encoder(CodecType::PCMU),
             Self::Pcma => create_encoder(CodecType::PCMA),
-            Self::Opus => create_opus_encoder(OPUS_PCM_RATE, 1, OpusApplication::Voip),
+            Self::G722 => create_encoder(CodecType::G722),
+            Self::Opus => create_opus_encoder(WIDEBAND_PCM_RATE, 1, OpusApplication::Voip),
         }
     }
 
@@ -221,8 +225,8 @@ impl Media {
             )?;
         }
         for (rate, payload_type) in [
-            (PHONE_RATE as u32, DTMF_NARROWBAND_PT),
-            (OPUS_RTP_RATE, DTMF_WIDEBAND_PT),
+            (PHONE_RATE as u32, DTMF_8KHZ_PT),
+            (OPUS_RTP_RATE, DTMF_48KHZ_PT),
         ] {
             if codecs.iter().any(|codec| codec.rtp_rate() == rate) {
                 engine.register_codec(
@@ -636,7 +640,7 @@ impl Media {
             receive.retain(|payload| payload.payload_type == primary.payload_type);
         }
 
-        // The WebRTC media engine needs explicit mappings for static G.711 payloads.
+        // The WebRTC media engine needs explicit mappings for static voice payloads.
         for payload in &receive {
             if payload.payload_type == payload.codec.payload_type()
                 && payload.codec != AudioCodec::Opus
@@ -867,20 +871,26 @@ fn payload_codec(audio: &MediaDescription, payload_type: u8) -> Option<AudioCode
     let static_codec = match payload_type {
         0 => Some(AudioCodec::Pcmu),
         8 => Some(AudioCodec::Pcma),
+        9 => Some(AudioCodec::G722),
         96..=127 => None,
         _ => return None,
     };
     let Some((name, rate, channels)) = rtpmap(audio, payload_type) else {
         return static_codec;
     };
-    [AudioCodec::Opus, AudioCodec::Pcmu, AudioCodec::Pcma]
-        .into_iter()
-        .find(|&codec| {
-            static_codec.is_none_or(|fixed| fixed == codec)
-                && name.eq_ignore_ascii_case(codec.sdp_name())
-                && rate == codec.rtp_rate()
-                && channels.unwrap_or(1) == if codec == AudioCodec::Opus { 2 } else { 1 }
-        })
+    [
+        AudioCodec::Opus,
+        AudioCodec::G722,
+        AudioCodec::Pcmu,
+        AudioCodec::Pcma,
+    ]
+    .into_iter()
+    .find(|&codec| {
+        static_codec.is_none_or(|fixed| fixed == codec)
+            && name.eq_ignore_ascii_case(codec.sdp_name())
+            && rate == codec.rtp_rate()
+            && channels.unwrap_or(1) == if codec == AudioCodec::Opus { 2 } else { 1 }
+    })
 }
 
 impl AudioTrack {
@@ -1318,6 +1328,10 @@ enum ReceiveDecoder {
         decoder: Box<dyn Decoder>,
         previous: Option<i16>,
     },
+    G722 {
+        decoder: Box<dyn Decoder>,
+        downsample: Option<BoxedResampler>,
+    },
     Opus {
         decoder: Box<opus_rs::OpusDecoder>,
         samples: Vec<f32>,
@@ -1329,6 +1343,17 @@ impl ReceiveDecoder {
         let decoder = match codec {
             AudioCodec::Pcmu => create_decoder(CodecType::PCMU),
             AudioCodec::Pcma => create_decoder(CodecType::PCMA),
+            AudioCodec::G722 => {
+                let decoder = create_decoder(CodecType::G722);
+                let rate = decoder.sample_rate();
+                let downsample = (rate != pcm_rate)
+                    .then(|| BoxedResampler::new(rate as usize, pcm_rate as usize))
+                    .transpose()?;
+                return Ok(Self::G722 {
+                    decoder,
+                    downsample,
+                });
+            }
             AudioCodec::Opus => {
                 let decoder =
                     opus_rs::OpusDecoder::new(pcm_rate as i32, 1).map_err(anyhow::Error::msg)?;
@@ -1347,6 +1372,16 @@ impl ReceiveDecoder {
 
     fn decode(&mut self, payload: &[u8], pcm_rate: u32) -> Option<Vec<i16>> {
         match self {
+            Self::G722 {
+                decoder,
+                downsample,
+            } => {
+                let decoded = decoder.decode(payload);
+                Some(match downsample {
+                    Some(resampler) => resampler.resample(&decoded),
+                    None => decoded,
+                })
+            }
             Self::Opus { decoder, samples } => {
                 // A mono decoder handles both mono and stereo Opus packets.
                 let count = decoder.decode(payload, samples.len(), samples).ok()?;
@@ -1429,5 +1464,27 @@ async fn receive_pcm(
                 Err(mpsc::error::TrySendError::Closed(_)) => return,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn g722_receive_matches_a_narrowband_pcm_port() -> Result<()> {
+        let mut encoder = AudioCodec::G722.encoder();
+        let mut decoder = ReceiveDecoder::new(AudioCodec::G722, PHONE_RATE as u32)?;
+        let frame = [2_000; MAX_FRAME_SAMPLES];
+
+        for _ in 0..3 {
+            let packet = encoder.encode(&frame);
+            let decoded = decoder
+                .decode(&packet, PHONE_RATE as u32)
+                .context("no decoded G.722 audio")?;
+            assert_eq!(decoded.len(), PHONE_RATE / 50);
+            assert!(decoded.iter().any(|&sample| sample > 1_000));
+        }
+        Ok(())
     }
 }

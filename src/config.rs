@@ -19,6 +19,7 @@ pub enum AudioCodec {
     #[default]
     Pcmu,
     Pcma,
+    G722,
     Opus,
 }
 
@@ -120,10 +121,10 @@ mod tests {
             [AudioCodec::Pcma]
         );
         assert_eq!(
-            config_with(r#","audio_codecs":["PCMA","OPUS"]"#)
+            config_with(r#","audio_codecs":["PCMA","G722","OPUS"]"#)
                 .codec_preferences()
                 .unwrap(),
-            [AudioCodec::Pcma, AudioCodec::Opus]
+            [AudioCodec::Pcma, AudioCodec::G722, AudioCodec::Opus]
         );
     }
 

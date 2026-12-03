@@ -24,7 +24,9 @@ Mit `sip.ca_pem` kann eine zusätzliche Zertifizierungsstelle hinterlegt werden.
 
 `audio_codecs` legt die Reihenfolge der angebotenen Sprachcodecs fest. Standardmäßig bietet der Client Opus vor PCMU und PCMA an. Mit `"audio_codec": "PCMU"` kannst du wie bisher einen einzelnen Codec fest einstellen. Der Client zeigt den ausgehandelten Codec beim Verbindungsaufbau an.
 
-Opus verwendet an der Audio-Schnittstelle 16 kHz PCM in Mono bei 48 kHz RTP-Takt. PCMU und PCMA verwenden jeweils 8 kHz für PCM und RTP. Der Client sendet in 20-ms-Paketen und kann Opus-Pakete bis zu 120 ms empfangen. Bei ausgehenden Anrufen verwendet er den ersten unterstützten Sprachcodec aus der SDP-Antwort. Die Gegenstelle muss dabei die angebotenen RTP-Payload-Typen für Sprache beibehalten.
+Füge `G722` für einen Breitband-Fallback hinzu, etwa mit `"audio_codecs": ["OPUS", "G722", "PCMU", "PCMA"]`. Mit `"audio_codec": "G722"` kannst du G.722 gezielt testen.
+
+Opus verwendet 16 kHz Mono-PCM bei 48 kHz RTP-Takt. G.722 verwendet 16 kHz Mono-PCM bei 8 kHz RTP-Takt. PCMU und PCMA verwenden jeweils 8 kHz für PCM und RTP. Der Client sendet in 20-ms-Paketen und kann Opus-Pakete bis zu 120 ms empfangen. Bei ausgehenden Anrufen verwendet er den ersten unterstützten Sprachcodec aus der SDP-Antwort. Die Gegenstelle muss dabei die angebotenen RTP-Payload-Typen für Sprache beibehalten.
 
 ## Unter Ubuntu
 
