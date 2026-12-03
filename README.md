@@ -38,6 +38,8 @@ unset SIP_PASSWORD
 
 Die Konsole akzeptiert `dial NUMMER`, `answer`, `hangup` und `quit`. Rufnummern können aus drei bis zwanzig Ziffern mit einem optionalen führenden Plus bestehen. Das Headset muss vor dem Gespräch als Standardgerät für Ein- und Ausgabe ausgewählt sein.
 
+Während eines verbundenen Gesprächs kannst du `0` bis `9`, `*` und `#` als DTMF senden. Gib zum Beispiel `#` oder `dtmf 123#` ein und drücke Enter. Die Gegenstelle muss dafür `telephone-event/8000` per SDP aushandeln.
+
 Für einen einzelnen Anruf bei einem WSS-Anbieter mit Gastzugang kann der Client direkt mit `--guest SIP_URI` gestartet werden. Beispiel für eine eigene lokale Testgegenstelle:
 
 ```bash

@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::media_engine::{MIME_TYPE_TELEPHONE_EVENT, MediaEngine};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::dtls_transport::dtls_role::DTLSRole;
 pub use webrtc::dtls_transport::dtls_transport_state::RTCDtlsTransportState as DtlsTransportState;
@@ -28,8 +29,8 @@ use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
 use webrtc::sdp::description::common::Attribute;
-use webrtc::track::track_local::TrackLocalWriter;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+use webrtc::track::track_local::{TrackLocal, TrackLocalContext, TrackLocalWriter};
 use webrtc::track::track_remote::TrackRemote;
 
 use crate::config::{AudioCodec, IceServerConfig};
@@ -40,6 +41,9 @@ const FRAME_DURATION: Duration = Duration::from_millis(20);
 const MIN_FRAME_SPACING: Duration = Duration::from_millis(19);
 const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const DTLS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
+const DTMF_PAYLOAD_TYPE: u8 = 101;
+const DTMF_TONE_FRAMES: u8 = 5;
+const DTMF_END_PACKETS: u8 = 3;
 
 impl AudioCodec {
     fn payload_type(self) -> u8 {
@@ -92,18 +96,38 @@ pub struct Media {
 
 #[derive(Clone)]
 pub struct MediaPlayer {
-    track: Arc<TrackLocalStaticRTP>,
+    track: Arc<AudioTrack>,
     observers: RtpObservers,
     codec: AudioCodec,
     ssrc: u32,
     stop: CancellationToken,
     clock: Arc<Mutex<RtpClock>>,
+    dtmf: mpsc::Sender<Vec<u8>>,
     lead_in_frames: usize,
 }
 
 struct RtpClock {
     epoch: Instant,
     sequence: u16,
+    dtmf: mpsc::Receiver<Vec<u8>>,
+}
+
+struct AudioTrack {
+    voice: TrackLocalStaticRTP,
+    dtmf: RwLock<Option<DtmfBinding>>,
+}
+
+#[derive(Clone)]
+struct DtmfBinding {
+    context: TrackLocalContext,
+    payload_type: u8,
+    events: u16,
+}
+
+struct DtmfEvent {
+    code: u8,
+    timestamp: u32,
+    index: u8,
 }
 
 impl Media {
@@ -149,6 +173,19 @@ impl Media {
             },
             RTPCodecType::Audio,
         )?;
+        engine.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_TELEPHONE_EVENT.into(),
+                    clock_rate: PHONE_RATE as u32,
+                    sdp_fmtp_line: "0-15".into(),
+                    ..Default::default()
+                },
+                payload_type: DTMF_PAYLOAD_TYPE,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )?;
         let registry = register_default_interceptors(Registry::new(), &mut engine)?;
         let mut settings = SettingEngine::default();
         settings.set_answering_dtls_role(DTLSRole::Server)?;
@@ -158,11 +195,10 @@ impl Media {
             .with_interceptor_registry(registry)
             .build();
         let pc = Arc::new(api.new_peer_connection(config).await?);
-        let track = Arc::new(TrackLocalStaticRTP::new(
-            audio,
-            "audio".into(),
-            "phone".into(),
-        ));
+        let track = Arc::new(AudioTrack {
+            voice: TrackLocalStaticRTP::new(audio, "audio".into(), "phone".into()),
+            dtmf: RwLock::new(None),
+        });
         let rtc_sender = pc.add_track(track.clone()).await?;
         let ssrc = rtc_sender
             .get_parameters()
@@ -219,6 +255,7 @@ impl Media {
             let _ = close_pc.close().await;
         });
 
+        let (dtmf, dtmf_receiver) = mpsc::channel(8);
         Ok(Self {
             pc,
             player: MediaPlayer {
@@ -230,7 +267,9 @@ impl Media {
                 clock: Arc::new(Mutex::new(RtpClock {
                     epoch: Instant::now(),
                     sequence: ssrc as u16,
+                    dtmf: dtmf_receiver,
                 })),
+                dtmf,
                 lead_in_frames: 0,
             },
             stop,
@@ -640,6 +679,123 @@ impl Drop for Media {
     }
 }
 
+#[async_trait::async_trait]
+impl TrackLocal for AudioTrack {
+    async fn bind(
+        &self,
+        context: &TrackLocalContext,
+    ) -> webrtc::error::Result<RTCRtpCodecParameters> {
+        let voice = self.voice.bind(context).await?;
+        let dtmf = context
+            .codec_parameters()
+            .iter()
+            .find(|codec| {
+                codec
+                    .capability
+                    .mime_type
+                    .eq_ignore_ascii_case(MIME_TYPE_TELEPHONE_EVENT)
+                    && codec.capability.clock_rate == PHONE_RATE as u32
+            })
+            .map(|codec| DtmfBinding {
+                context: context.clone(),
+                payload_type: codec.payload_type,
+                events: dtmf_event_mask(&codec.capability.sdp_fmtp_line),
+            });
+        *self.dtmf.write().unwrap_or_else(|error| error.into_inner()) = dtmf;
+        Ok(voice)
+    }
+
+    async fn unbind(&self, context: &TrackLocalContext) -> webrtc::error::Result<()> {
+        self.voice.unbind(context).await?;
+        let mut dtmf = self.dtmf.write().unwrap_or_else(|error| error.into_inner());
+        if dtmf
+            .as_ref()
+            .is_some_and(|binding| binding.context.id() == context.id())
+        {
+            *dtmf = None;
+        }
+        Ok(())
+    }
+
+    fn id(&self) -> &str {
+        self.voice.id()
+    }
+
+    fn rid(&self) -> Option<&str> {
+        self.voice.rid()
+    }
+
+    fn stream_id(&self) -> &str {
+        self.voice.stream_id()
+    }
+
+    fn kind(&self) -> RTPCodecType {
+        self.voice.kind()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn dtmf_event_mask(fmtp: &str) -> u16 {
+    if fmtp.trim().is_empty() {
+        return u16::MAX;
+    }
+    let mut mask = 0;
+    for range in fmtp.split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        if let (Ok(first), Ok(last)) = (first.trim().parse::<u8>(), last.trim().parse::<u8>()) {
+            for event in first..=last.min(15) {
+                mask |= 1 << event;
+            }
+        }
+    }
+    mask
+}
+
+impl DtmfEvent {
+    fn packet(&self, binding: &DtmfBinding, sequence_number: u16) -> Result<RtpPacket> {
+        let duration = u16::from((self.index + 1).min(DTMF_TONE_FRAMES)) * FRAME_SAMPLES as u16;
+        let end = if self.index + 1 >= DTMF_TONE_FRAMES {
+            0x80
+        } else {
+            0
+        };
+        let [duration_hi, duration_lo] = duration.to_be_bytes();
+        let mut packet = RtpPacket {
+            header: Header {
+                version: 2,
+                marker: self.index == 0,
+                payload_type: binding.payload_type,
+                sequence_number,
+                timestamp: self.timestamp,
+                ssrc: binding.context.ssrc(),
+                ..Default::default()
+            },
+            payload: bytes::Bytes::copy_from_slice(&[
+                self.code,
+                end | 10,
+                duration_hi,
+                duration_lo,
+            ]),
+        };
+        if let Some(mid) = binding.context.mid()
+            && let Some(extension) = binding
+                .context
+                .header_extensions()
+                .iter()
+                .find(|extension| extension.uri == webrtc::sdp::extmap::SDES_MID_URI)
+        {
+            packet.header.set_extension(
+                extension.id as u8,
+                bytes::Bytes::copy_from_slice(mid.as_bytes()),
+            )?;
+        }
+        Ok(packet)
+    }
+}
+
 impl MediaPlayer {
     pub fn with_rtp_lead_in(mut self, frames: usize) -> Self {
         self.lead_in_frames = frames;
@@ -656,6 +812,40 @@ impl MediaPlayer {
 
     pub async fn play_stream(&self, pcm: mpsc::Receiver<Vec<i16>>) -> Result<()> {
         self.play_stream_with_start(pcm, |_| {}).await
+    }
+
+    /// Queue a complete DTMF sequence for the active audio stream.
+    pub fn queue_dtmf(&self, sequence: &str) -> Result<()> {
+        ensure!(!self.stop.is_cancelled(), "the media connection is closed");
+        ensure!(
+            (1..=32).contains(&sequence.len()),
+            "DTMF needs 1 to 32 digits"
+        );
+        let binding = self
+            .track
+            .dtmf
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let binding = binding
+            .as_ref()
+            .context("SIP peer did not negotiate telephone-event/8000")?;
+        let codes = sequence
+            .chars()
+            .map(|digit| {
+                let mut text = [0; 4];
+                let code =
+                    rsipstack::sip::event_packages::dtmf_char_code(digit.encode_utf8(&mut text))
+                        .context("DTMF accepts 0-9, *, # and A-D")?;
+                ensure!(
+                    binding.events & (1 << code) != 0,
+                    "SIP peer does not support DTMF {digit}"
+                );
+                Ok(code)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.dtmf
+            .try_send(codes)
+            .context("the DTMF queue is unavailable")
     }
 
     /// Report the number of lead-in frames just before queuing the first source frame.
@@ -707,20 +897,58 @@ impl MediaPlayer {
         let payload_type = self.codec.payload_type();
         let mut encoder = create_encoder(self.codec.codec_type());
         let mut marker = true;
+        let mut dtmf_sequence = Vec::new().into_iter();
+        let mut dtmf_event = None;
+        let mut dtmf_gap = false;
         let mut send = async |frame: &[i16], scheduled_at: Instant| -> Result<Instant> {
-            let packet = RtpPacket {
-                header: Header {
-                    version: 2,
-                    marker,
-                    payload_type,
-                    sequence_number: clock.sequence,
+            if dtmf_event.is_none() && !dtmf_gap {
+                if dtmf_sequence.len() == 0
+                    && let Ok(sequence) = clock.dtmf.try_recv()
+                {
+                    dtmf_sequence = sequence.into_iter();
+                }
+                dtmf_event = dtmf_sequence.next().map(|code| DtmfEvent {
+                    code,
                     timestamp,
-                    ssrc: self.ssrc,
-                    ..Default::default()
-                },
-                payload: encoder.encode(frame).into(),
+                    index: 0,
+                });
+            }
+            let (packet, bytes) = if let Some(event) = &mut dtmf_event {
+                let binding = self
+                    .track
+                    .dtmf
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+                    .context("the negotiated DTMF stream closed")?;
+                let packet = event.packet(&binding, clock.sequence)?;
+                // The static voice track would overwrite this packet's payload type.
+                let bytes = binding.context.write_stream().write_rtp(&packet).await?;
+                event.index += 1;
+                if event.index == DTMF_TONE_FRAMES + DTMF_END_PACKETS - 1 {
+                    dtmf_event = None;
+                    dtmf_gap = true;
+                }
+                marker = true;
+                (packet, bytes)
+            } else {
+                let packet = RtpPacket {
+                    header: Header {
+                        version: 2,
+                        marker,
+                        payload_type,
+                        sequence_number: clock.sequence,
+                        timestamp,
+                        ssrc: self.ssrc,
+                        ..Default::default()
+                    },
+                    payload: encoder.encode(frame).into(),
+                };
+                let bytes = self.track.voice.write_rtp(&packet).await?;
+                marker = false;
+                dtmf_gap = false;
+                (packet, bytes)
             };
-            let bytes = self.track.write_rtp(&packet).await?;
             ensure!(bytes != 0, "the WebRTC audio track has no active transport");
             for observer in self
                 .observers
@@ -729,10 +957,9 @@ impl MediaPlayer {
                 .iter()
             {
                 observer.on_egress(&packet);
-                observer.on_send_complete(payload_type);
+                observer.on_send_complete(packet.header.payload_type);
             }
             clock.sequence = clock.sequence.wrapping_add(1);
-            marker = false;
             timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
             // Stay on the 20 ms grid while limiting catch-up after a late wake.
             Ok((scheduled_at + FRAME_DURATION).max(Instant::now() + MIN_FRAME_SPACING))

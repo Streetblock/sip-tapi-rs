@@ -7,7 +7,7 @@ use rsipstack::dialog::authenticate::verify_digest;
 use rsipstack::sip::{Header, Headers, Method, Request, Response, SipMessage, StatusCode, typed};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use sip_tapi_rs::config::{AudioCodec, SipConfig};
-use sip_tapi_rs::media::Media;
+use sip_tapi_rs::media::{Media, RtpObserver, RtpPacket};
 use sip_tapi_rs::sip::{Call, SipClient};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -375,6 +375,81 @@ async fn guest_invite_skips_registration() -> Result<()> {
         Pair::connect(AudioCodec::Pcmu, true).await?.finish().await
     })
     .await?
+}
+
+struct IncomingRtp(mpsc::UnboundedSender<RtpPacket>);
+
+impl RtpObserver for IncomingRtp {
+    fn on_ingress(&self, packet: &RtpPacket) {
+        let _ = self.0.send(packet.clone());
+    }
+}
+
+#[tokio::test]
+async fn in_call_dtmf_preserves_the_audio_rtp_stream() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let mut pair = Pair::connect(AudioCodec::Pcmu, false).await?;
+        let (sender, mut packets) = mpsc::unbounded_channel();
+        pair.bob_call
+            .media
+            .observe_rtp(Arc::new(IncomingRtp(sender)));
+        let player = pair.alice_call.media.player();
+        let audio = vec![2_000; 160 * 30];
+        let send = player.play(&audio);
+        let observe = async {
+            let first = packets.recv().await.context("missing voice RTP")?;
+            assert_eq!(first.header.payload_type, 0);
+            player.queue_dtmf("1#")?;
+
+            let mut last_sequence = first.header.sequence_number;
+            let mut events: Vec<(u8, u32)> = Vec::new();
+            let mut end_packets = 0;
+            loop {
+                let packet = packets.recv().await.context("missing DTMF or voice RTP")?;
+                assert_eq!(packet.header.ssrc, first.header.ssrc);
+                assert_eq!(packet.header.sequence_number, last_sequence.wrapping_add(1));
+                last_sequence = packet.header.sequence_number;
+                if packet.header.payload_type == 0 {
+                    if end_packets == 6 {
+                        assert_ne!(packet.header.timestamp, events.last().unwrap().1);
+                        break;
+                    }
+                    continue;
+                }
+
+                assert!(packet.header.payload_type >= 96);
+                assert_eq!(packet.payload.len(), 4);
+                let event = packet.payload[0];
+                let duration = u16::from_be_bytes([packet.payload[2], packet.payload[3]]);
+                let end = packet.payload[1] & 0x80 != 0;
+                assert!(duration > 0);
+                if packet.header.marker {
+                    events.push((event, packet.header.timestamp));
+                }
+                assert_eq!(events.last(), Some(&(event, packet.header.timestamp)));
+                if end {
+                    end_packets += 1;
+                }
+            }
+            assert_eq!(
+                events.iter().map(|&(event, _)| event).collect::<Vec<_>>(),
+                [1, 11]
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(send, observe)?;
+        let mut received_audio = pair.bob_call.media.take_pcm()?;
+        check_samples(
+            received_audio
+                .recv()
+                .await
+                .context("missing decoded voice")?,
+            2_000,
+        );
+        pair.finish().await
+    })
+    .await
+    .context("in-call DTMF loopback timed out")?
 }
 
 async fn check_rtp_lead_in(audio: &mut mpsc::Receiver<Vec<i16>>, frames: usize) -> Result<()> {

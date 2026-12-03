@@ -9,7 +9,7 @@ use rsipstack::sip::Uri;
 use sip_tapi_rs::config::Config;
 use sip_tapi_rs::cti::{self, Command, Event, State, valid_number};
 use sip_tapi_rs::headset::Headset;
-use sip_tapi_rs::media::Media;
+use sip_tapi_rs::media::{Media, MediaPlayer};
 use sip_tapi_rs::sip::{Call, OfferedCall, SipClient};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -32,6 +32,11 @@ struct Controls {
     console: mpsc::Receiver<String>,
     stop: CancellationToken,
     console_id: u32,
+}
+
+enum Input {
+    Control(Command),
+    Dtmf(String),
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +75,7 @@ async fn main() -> Result<()> {
     }
     let mut controls = Controls::new(commands);
 
-    println!("SIP registered. Commands: dial NUMBER, answer, hangup, quit");
+    println!("SIP registered. Commands: dial NUMBER, answer, hangup, quit, dtmf DIGITS");
     let result = run(&mut client, &config, &dial_host, &mut controls, &events).await;
     let unregister = client.close().await;
     result.and(unregister)
@@ -93,7 +98,7 @@ async fn run_guest(config: &Config, destination: &str) -> Result<()> {
         id: FIRST_CONSOLE_ID,
         number: label,
     };
-    println!("Guest SIP call. Commands: hangup, quit");
+    println!("Guest SIP call. Commands: hangup, quit, dtmf DIGITS");
     let result = dial(&client, config, destination, &mut controls, &call).await;
     call.publish(State::Disconnected);
     let close = client.close().await;
@@ -111,7 +116,7 @@ async fn run(
     loop {
         tokio::select! {
             command = controls.receive(None) => match command {
-                Some(Command::Dial { id, number }) => {
+                Some(Input::Control(Command::Dial { id, number })) => {
                     let call = CallEvents { events, id, number: &number };
                     let destination = format!("sip:{number}@{dial_host}");
                     call.finish(dial(client, config, &destination, controls, &call).await);
@@ -158,7 +163,7 @@ async fn handle_offer(
     let action = tokio::select! {
         () = offer.ended() => return Ok(()),
         () = tokio::time::sleep(Duration::from_secs(45)) => return offer.reject(),
-        action = controls.for_call(call) => action,
+        action = controls.for_call(call, None) => action,
     };
     if !matches!(action, Action::Answer) {
         return offer.reject();
@@ -179,7 +184,7 @@ async fn connect_and_run(
     let mut call = loop {
         tokio::select! {
             call = &mut setup => break call?,
-            action = controls.for_call(events) => match action {
+            action = controls.for_call(events, None) => match action {
                 Action::Answer => {}
                 Action::Hangup | Action::Quit => return Ok(()),
             },
@@ -222,7 +227,7 @@ async fn run_media(
                     bail!("speaker stream ended");
                 }
             }
-            action = controls.for_call(events) => match action {
+            action = controls.for_call(events, Some(&player)) => match action {
                 Action::Answer => {}
                 Action::Hangup | Action::Quit => return Ok(()),
             }
@@ -247,12 +252,12 @@ impl Controls {
         }
     }
 
-    async fn receive(&mut self, active: Option<u32>) -> Option<Command> {
+    async fn receive(&mut self, active: Option<u32>) -> Option<Input> {
         loop {
             let line = tokio::select! {
                 biased;
                 () = self.stop.cancelled() => return None,
-                Some(command) = self.tapi.recv() => return Some(command),
+                Some(command) = self.tapi.recv() => return Some(Input::Control(command)),
                 Some(line) = self.console.recv() => line,
             };
             let mut fields = line.split_whitespace();
@@ -264,20 +269,20 @@ impl Controls {
                     } else {
                         FIRST_CONSOLE_ID
                     };
-                    return Some(Command::Dial {
+                    return Some(Input::Control(Command::Dial {
                         id,
                         number: number.to_owned(),
-                    });
+                    }));
                 }
                 (Some("answer"), None, None) => {
                     if let Some(id) = active {
-                        return Some(Command::Answer { id });
+                        return Some(Input::Control(Command::Answer { id }));
                     }
                     eprintln!("No pending call.");
                 }
                 (Some("hangup"), None, None) => {
                     if let Some(id) = active {
-                        return Some(Command::Drop { id });
+                        return Some(Input::Control(Command::Drop { id }));
                     }
                     eprintln!("No active call.");
                 }
@@ -285,18 +290,30 @@ impl Controls {
                     self.stop.cancel();
                     return None;
                 }
+                (Some("dtmf"), Some(digits), None) | (Some(digits), None, None)
+                    if valid_dtmf(digits) =>
+                {
+                    if active.is_some() {
+                        return Some(Input::Dtmf(digits.to_owned()));
+                    }
+                    eprintln!("DTMF requires a connected call.");
+                }
                 (None, _, _) => {}
-                _ => eprintln!("Use dial NUMBER, answer, hangup, or quit."),
+                _ => eprintln!("Use dial NUMBER, answer, hangup, quit, or dtmf DIGITS."),
             }
         }
     }
 
-    async fn for_call(&mut self, call: &CallEvents<'_>) -> Action {
+    async fn for_call(&mut self, call: &CallEvents<'_>, player: Option<&MediaPlayer>) -> Action {
         loop {
             match self.receive(Some(call.id)).await {
-                Some(Command::Answer { id }) if id == call.id => return Action::Answer,
-                Some(Command::Drop { id }) if id == call.id => return Action::Hangup,
-                Some(Command::Dial { id, number }) if id != call.id => {
+                Some(Input::Control(Command::Answer { id })) if id == call.id => {
+                    return Action::Answer;
+                }
+                Some(Input::Control(Command::Drop { id })) if id == call.id => {
+                    return Action::Hangup;
+                }
+                Some(Input::Control(Command::Dial { id, number })) if id != call.id => {
                     eprintln!("A call is already active.");
                     CallEvents {
                         events: call.events,
@@ -305,11 +322,25 @@ impl Controls {
                     }
                     .publish(State::Disconnected);
                 }
+                Some(Input::Dtmf(digits)) => match player {
+                    Some(player) => match player.queue_dtmf(&digits) {
+                        Ok(()) => println!("DTMF queued."),
+                        Err(error) => eprintln!("DTMF: {error:#}"),
+                    },
+                    None => eprintln!("DTMF requires a connected call."),
+                },
                 Some(_) => {}
                 None => return Action::Quit,
             }
         }
     }
+}
+
+fn valid_dtmf(digits: &str) -> bool {
+    (1..=32).contains(&digits.len())
+        && digits
+            .bytes()
+            .all(|digit| matches!(digit, b'0'..=b'9' | b'*' | b'#'))
 }
 
 impl CallEvents<'_> {

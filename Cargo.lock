@@ -2639,6 +2639,7 @@ name = "sip-tapi-rs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "audio-codec",
  "bytes",
  "clap",
