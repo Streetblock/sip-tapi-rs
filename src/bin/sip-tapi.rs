@@ -27,6 +27,12 @@ struct Cli {
     /// Place one direct SIP call as a guest using the configured WSS endpoint.
     #[arg(long, value_name = "SIP_URI")]
     guest: Option<String>,
+    /// Use classic SIP/TLS with SRTP and the specified outbound proxy.
+    #[arg(long, value_name = "HOST", conflicts_with = "guest")]
+    sip_tls: Option<String>,
+    /// Override the classic SIP/TLS port (default 5061).
+    #[arg(long, requires = "sip_tls")]
+    sip_tls_port: Option<u16>,
     /// Read a UTF-8 SIP password from redirected stdin and save it for this profile.
     #[cfg(windows)]
     #[arg(long, conflicts_with = "guest")]
@@ -51,7 +57,19 @@ async fn main() -> Result<()> {
     }
 
     let password = credentials::password(&config.sip)?;
-    let client = SipClient::connect(&config.sip, password, true).await?;
+    let client = match cli.sip_tls {
+        Some(host) => {
+            SipClient::connect_tls(
+                &config.sip,
+                &host,
+                cli.sip_tls_port.unwrap_or(5061),
+                password,
+                true,
+            )
+            .await?
+        }
+        None => SipClient::connect(&config.sip, password, true).await?,
+    };
     if let Err(error) = cti::spawn(commands, events.clone()) {
         client.close().await?;
         return Err(error);

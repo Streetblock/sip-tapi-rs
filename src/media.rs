@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use audio_codec::{
     create_opus_encoder,
 };
 use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream};
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +40,10 @@ use webrtc::track::track_local::{TrackLocal, TrackLocalContext};
 use webrtc::track::track_remote::TrackRemote;
 
 use crate::config::{AudioCodec, IceServerConfig};
+
+mod classic;
+use classic::{ClassicConnection, ClassicMedia};
+
 pub const PHONE_RATE: usize = 8_000;
 
 const WIDEBAND_PCM_RATE: u32 = 16_000;
@@ -116,15 +122,41 @@ pub trait RtpObserver: Send + Sync {
 type RtpObservers = Arc<RwLock<Vec<Arc<dyn RtpObserver>>>>;
 
 pub struct Media {
-    pc: Arc<RTCPeerConnection>,
-    codecs: Vec<AudioCodec>,
+    transport: MediaTransport,
     stop: CancellationToken,
     player: MediaPlayer,
     pcm: Option<mpsc::Receiver<Vec<i16>>>,
-    pcm_subscribers: broadcast::WeakSender<Arc<[i16]>>,
-    peer_state: watch::Receiver<PeerConnectionState>,
-    ice_state: watch::Receiver<IceConnectionState>,
-    dtls_state: watch::Receiver<DtlsTransportState>,
+    receive: PcmSink,
+    states: MediaStates,
+}
+
+enum MediaTransport {
+    WebRtc {
+        peer: Arc<RTCPeerConnection>,
+        codecs: Vec<AudioCodec>,
+    },
+    Classic {
+        media: ClassicMedia,
+        state: watch::Sender<PeerConnectionState>,
+    },
+}
+
+struct MediaStates {
+    peer: watch::Receiver<PeerConnectionState>,
+    ice: watch::Receiver<IceConnectionState>,
+    dtls: watch::Receiver<DtlsTransportState>,
+}
+
+#[derive(Clone)]
+struct PcmSink {
+    pcm: mpsc::Sender<Vec<i16>>,
+    subscribers: broadcast::WeakSender<Arc<[i16]>>,
+    observers: RtpObservers,
+}
+
+enum RtpSource {
+    WebRtc(Arc<TrackRemote>),
+    Classic(Arc<ClassicConnection>),
 }
 
 /// Device-independent mono signed 16-bit PCM for one call.
@@ -153,6 +185,7 @@ struct RtpClock {
     dtmf: mpsc::Receiver<Vec<u8>>,
 }
 
+#[derive(Default)]
 struct AudioTrack {
     negotiation: RwLock<Option<AudioNegotiation>>,
     binding: RwLock<Option<Arc<AudioBinding>>>,
@@ -171,9 +204,14 @@ struct AudioNegotiation {
 }
 
 struct AudioBinding {
-    context: TrackLocalContext,
+    writer: RtpWriter,
     voice: AudioPayload,
     dtmf: Option<DtmfBinding>,
+}
+
+enum RtpWriter {
+    WebRtc(TrackLocalContext),
+    Classic(Arc<ClassicConnection>),
 }
 
 struct DtmfBinding {
@@ -266,10 +304,7 @@ impl Media {
             .with_interceptor_registry(registry)
             .build();
         let pc = Arc::new(api.new_peer_connection(config).await?);
-        let track = Arc::new(AudioTrack {
-            negotiation: RwLock::new(None),
-            binding: RwLock::new(None),
-        });
+        let track = Arc::new(AudioTrack::default());
         let rtc_sender = pc.add_track(track.clone()).await?;
         let ssrc = rtc_sender
             .get_parameters()
@@ -296,37 +331,40 @@ impl Media {
             Box::pin(async {})
         }));
 
-        let stop = CancellationToken::new();
-        let observers = RtpObservers::default();
-        let (sender, pcm) = mpsc::channel(250);
-        let (pcm_broadcast, _) = broadcast::channel(PCM_RECEIVE_QUEUE);
-        let pcm_subscribers = pcm_broadcast.downgrade();
-        let receive_subscribers = pcm_subscribers.clone();
-        let receive_stop = stop.clone();
-        let receive_observers = observers.clone();
-        let receive_audio = track.clone();
+        let media = Self::with_transport(
+            MediaTransport::WebRtc {
+                peer: pc.clone(),
+                codecs: codecs.to_vec(),
+            },
+            MediaStates {
+                peer: peer_state,
+                ice: ice_state,
+                dtls: dtls_state,
+            },
+            track.clone(),
+            ssrc as u16,
+        );
+        let receive_stop = media.stop.clone();
+        let receive_pcm_sink = media.receive.clone();
+        let receive_audio = track;
         pc.on_track(Box::new(move |track, _, _| {
             let stop = receive_stop.clone();
-            let observers = receive_observers.clone();
-            let pcm = sender.clone();
-            let subscribers = receive_subscribers.clone();
+            let sink = receive_pcm_sink.clone();
             let audio = receive_audio.clone();
             Box::pin(async move {
                 if track.kind() == RTPCodecType::Audio
                     && let Some(negotiation) = audio.negotiation()
                 {
                     tokio::spawn(receive_pcm(
-                        track,
+                        RtpSource::WebRtc(track),
                         stop,
-                        pcm,
-                        subscribers,
+                        sink,
                         negotiation,
-                        observers,
                     ));
                 }
             })
         }));
-        let rtcp_stop = stop.clone();
+        let rtcp_stop = media.stop.clone();
         tokio::spawn(async move {
             let mut buf = [0; 1500];
             tokio::select! {
@@ -334,25 +372,68 @@ impl Media {
                 () = async { while rtc_sender.read(&mut buf).await.is_ok() {} } => {}
             }
         });
-        let close_pc = pc.clone();
+        let close_stop = media.stop.clone();
+        tokio::spawn(async move {
+            close_stop.cancelled().await;
+            let _ = pc.close().await;
+        });
+        Ok(media)
+    }
+
+    pub(crate) async fn classic(ip: IpAddr) -> Result<Self> {
+        let media = ClassicMedia::bind(ip).await?;
+        let (state, peer) = watch::channel(PeerConnectionState::New);
+        let (_, ice) = watch::channel(IceConnectionState::Unspecified);
+        let (_, dtls) = watch::channel(DtlsTransportState::Unspecified);
+        let mut sequence = [0; 2];
+        SystemRandom::new()
+            .fill(&mut sequence)
+            .map_err(|_| anyhow::anyhow!("could not initialize RTP sequence number"))?;
+        Ok(Self::with_transport(
+            MediaTransport::Classic { media, state },
+            MediaStates { peer, ice, dtls },
+            Arc::new(AudioTrack::default()),
+            u16::from_be_bytes(sequence),
+        ))
+    }
+
+    pub(crate) fn is_classic(&self) -> bool {
+        match &self.transport {
+            MediaTransport::WebRtc { .. } => false,
+            MediaTransport::Classic { .. } => true,
+        }
+    }
+
+    fn with_transport(
+        transport: MediaTransport,
+        states: MediaStates,
+        track: Arc<AudioTrack>,
+        sequence: u16,
+    ) -> Self {
+        let stop = CancellationToken::new();
+        let observers = RtpObservers::default();
+        let (sender, pcm) = mpsc::channel(250);
+        let (pcm_broadcast, _) = broadcast::channel(PCM_RECEIVE_QUEUE);
+        let receive = PcmSink {
+            pcm: sender,
+            subscribers: pcm_broadcast.downgrade(),
+            observers: observers.clone(),
+        };
         let close_stop = stop.clone();
         tokio::spawn(async move {
             close_stop.cancelled().await;
             drop(pcm_broadcast);
-            let _ = close_pc.close().await;
         });
-
         let (dtmf, dtmf_receiver) = mpsc::channel(8);
-        Ok(Self {
-            pc,
-            codecs: codecs.to_vec(),
+        Self {
+            transport,
             player: MediaPlayer {
                 track,
                 observers,
                 stop: stop.clone(),
                 clock: Arc::new(Mutex::new(RtpClock {
                     epoch: Instant::now(),
-                    sequence: ssrc as u16,
+                    sequence,
                     dtmf: dtmf_receiver,
                 })),
                 dtmf,
@@ -360,11 +441,9 @@ impl Media {
             },
             stop,
             pcm: Some(pcm),
-            pcm_subscribers,
-            peer_state,
-            ice_state,
-            dtls_state,
-        })
+            receive,
+            states,
+        }
     }
 
     /// The primary voice codec selected for this call.
@@ -399,7 +478,7 @@ impl Media {
     /// Slow subscribers receive `Lagged` without blocking the call or other listeners.
     /// Frame lengths follow the received audio packets and may vary.
     pub fn subscribe_pcm(&self) -> broadcast::Receiver<Arc<[i16]>> {
-        match self.pcm_subscribers.upgrade() {
+        match self.receive.subscribers.upgrade() {
             Some(sender) if !self.stop.is_cancelled() => sender.subscribe(),
             _ => broadcast::channel(1).1,
         }
@@ -436,49 +515,139 @@ impl Media {
     }
 
     pub fn state(&self) -> watch::Receiver<PeerConnectionState> {
-        self.peer_state.clone()
+        self.states.peer.clone()
     }
 
     pub fn ice_state(&self) -> watch::Receiver<IceConnectionState> {
-        self.ice_state.clone()
+        self.states.ice.clone()
     }
 
     pub fn dtls_state(&self) -> watch::Receiver<DtlsTransportState> {
-        self.dtls_state.clone()
+        self.states.dtls.clone()
     }
 
     pub fn close(&self) {
         self.stop.cancel();
+        if let MediaTransport::Classic { state, .. } = &self.transport {
+            let mut binding = self
+                .player
+                .track
+                .binding
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            *binding = None;
+            state.send_replace(PeerConnectionState::Closed);
+        }
     }
 
     pub async fn offer(&self) -> Result<String> {
-        self.local_sdp(self.pc.create_offer(None).await?, false)
-            .await
+        ensure!(!self.stop.is_cancelled(), "the media connection is closed");
+        match &self.transport {
+            MediaTransport::WebRtc { peer, .. } => {
+                Self::local_sdp(peer, peer.create_offer(None).await?, false).await
+            }
+            MediaTransport::Classic { media, .. } => media.offer(),
+        }
     }
 
     pub async fn answer(&self, offer: &str) -> Result<String> {
-        let synthetic_bundle = self.set_remote(RTCSdpType::Offer, offer).await?;
-        self.local_sdp(self.pc.create_answer(None).await?, synthetic_bundle)
-            .await
+        ensure!(!self.stop.is_cancelled(), "the media connection is closed");
+        match &self.transport {
+            MediaTransport::WebRtc { peer, codecs } => {
+                let synthetic_bundle = self
+                    .set_remote(peer, codecs, RTCSdpType::Offer, offer)
+                    .await?;
+                Self::local_sdp(peer, peer.create_answer(None).await?, synthetic_bundle).await
+            }
+            MediaTransport::Classic { media, state } => {
+                let (answer, connection) = media.answer(offer).await?;
+                self.start_classic(connection, state)?;
+                Ok(answer)
+            }
+        }
     }
 
     pub async fn apply_answer(&self, answer: &str) -> Result<()> {
-        self.set_remote(RTCSdpType::Answer, answer).await?;
+        ensure!(!self.stop.is_cancelled(), "the media connection is closed");
+        match &self.transport {
+            MediaTransport::WebRtc { peer, codecs } => {
+                self.set_remote(peer, codecs, RTCSdpType::Answer, answer)
+                    .await?;
+                Ok(())
+            }
+            MediaTransport::Classic { media, state } => {
+                let connection = media.apply_answer(answer).await?;
+                self.start_classic(connection, state)
+            }
+        }
+    }
+
+    fn start_classic(
+        &self,
+        connection: Arc<ClassicConnection>,
+        state: &watch::Sender<PeerConnectionState>,
+    ) -> Result<()> {
+        let track = &self.player.track;
+        let mut binding = track
+            .binding
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        ensure!(!self.stop.is_cancelled(), "the media connection is closed");
+        ensure!(binding.is_none(), "classic media is already connected");
+        let voice = AudioPayload {
+            codec: AudioCodec::Pcma,
+            payload_type: AudioCodec::Pcma.payload_type(),
+        };
+        let negotiation = AudioNegotiation {
+            primary: voice,
+            receive: vec![voice],
+        };
+        let dtmf = connection.dtmf().map(|(payload_type, events)| DtmfBinding {
+            payload_type,
+            events,
+        });
+        *binding = Some(Arc::new(AudioBinding {
+            writer: RtpWriter::Classic(connection.clone()),
+            voice,
+            dtmf,
+        }));
+        track.set_negotiation(Some(negotiation.clone()));
+        state.send_replace(PeerConnectionState::Connected);
+        drop(binding);
+
+        let sink = self.receive.clone();
+        let media_stop = self.stop.clone();
+        let media_state = state.clone();
+        let rtp = RtpSource::Classic(connection.clone());
+        tokio::spawn(async move {
+            receive_pcm(rtp, media_stop.clone(), sink, negotiation).await;
+            if !media_stop.is_cancelled() {
+                media_state.send_if_modified(|state| {
+                    if *state != PeerConnectionState::Connected {
+                        return false;
+                    }
+                    *state = PeerConnectionState::Failed;
+                    true
+                });
+                media_stop.cancel();
+            }
+        });
+        let rtcp_stop = self.stop.clone();
+        tokio::spawn(async move { connection.run_rtcp(&rtcp_stop).await });
         Ok(())
     }
 
     async fn local_sdp(
-        &self,
+        peer: &RTCPeerConnection,
         description: RTCSessionDescription,
         synthetic_bundle: bool,
     ) -> Result<String> {
-        let mut gathering = self.pc.gathering_complete_promise().await;
-        self.pc.set_local_description(description).await?;
+        let mut gathering = peer.gathering_complete_promise().await;
+        peer.set_local_description(description).await?;
         timeout(Duration::from_secs(12), gathering.recv())
             .await
             .context("ICE candidate gathering timed out")?;
-        let local = self
-            .pc
+        let local = peer
             .local_description()
             .await
             .context("local SDP missing")?;
@@ -508,7 +677,13 @@ impl Media {
         Ok(sdp.marshal())
     }
 
-    async fn set_remote(&self, kind: RTCSdpType, sdp: &str) -> Result<bool> {
+    async fn set_remote(
+        &self,
+        peer: &RTCPeerConnection,
+        codecs: &[AudioCodec],
+        kind: RTCSdpType,
+        sdp: &str,
+    ) -> Result<bool> {
         let parse = match kind {
             RTCSdpType::Offer => RTCSessionDescription::offer,
             RTCSdpType::Answer => RTCSessionDescription::answer,
@@ -517,8 +692,7 @@ impl Media {
         let description = parse(sdp.to_owned()).context("invalid remote SDP")?;
         let mut parsed = description.unmarshal().context("invalid remote SDP")?;
         let local_offer = if kind == RTCSdpType::Answer {
-            let offer = self
-                .pc
+            let offer = peer
                 .local_description()
                 .await
                 .context("missing local SIP SDP offer")?;
@@ -570,7 +744,7 @@ impl Media {
                 }),
             "remote SDP lacks a DTLS fingerprint"
         );
-        let negotiation = self.negotiate_audio(audio, offered_audio)?;
+        let negotiation = Self::negotiate_audio(codecs, audio, offered_audio)?;
 
         // RFC 4145 permits the DTLS role at session level. webrtc-rs reads it
         // from the media section when selecting the active or passive side.
@@ -655,7 +829,7 @@ impl Media {
 
         let description = parse(parsed.marshal())?;
         self.player.track.set_negotiation(Some(negotiation));
-        if let Err(error) = self.pc.set_remote_description(description).await {
+        if let Err(error) = peer.set_remote_description(description).await {
             self.player.track.set_negotiation(None);
             return Err(error.into());
         }
@@ -672,7 +846,7 @@ impl Media {
     }
 
     fn negotiate_audio(
-        &self,
+        codecs: &[AudioCodec],
         audio: &mut MediaDescription,
         offered_audio: Option<&MediaDescription>,
     ) -> Result<AudioNegotiation> {
@@ -683,7 +857,7 @@ impl Media {
             .filter_map(|pt| {
                 let payload_type = pt.parse().ok()?;
                 let codec = payload_codec(audio, payload_type)?;
-                self.codecs.contains(&codec).then_some(AudioPayload {
+                codecs.contains(&codec).then_some(AudioPayload {
                     codec,
                     payload_type,
                 })
@@ -703,7 +877,7 @@ impl Media {
             }
             receive.first().copied()
         } else {
-            self.codecs.iter().find_map(|codec| {
+            codecs.iter().find_map(|codec| {
                 receive.iter().copied().find(|payload| payload.codec == *codec)
             })
         }.context("no mutually supported voice codec in the SIP SDP")?;
@@ -756,6 +930,14 @@ impl Media {
     }
 
     pub async fn wait_connected(&self) -> Result<()> {
+        if self.is_classic() {
+            ensure!(
+                !self.stop.is_cancelled()
+                    && *self.states.peer.borrow() == PeerConnectionState::Connected,
+                "the classic SRTP media has no negotiated transport"
+            );
+            return Ok(());
+        }
         let mut peer = self.state();
         let mut ice = self.ice_state();
         let connection = async {
@@ -808,13 +990,19 @@ impl Media {
     }
 
     pub async fn connection_diagnostics(&self) -> String {
-        let local = self.pc.local_description().await;
-        let remote = self.pc.remote_description().await;
+        let peer = match &self.transport {
+            MediaTransport::WebRtc { peer, .. } => peer,
+            MediaTransport::Classic { .. } => {
+                return format!("classic SDES-SRTP, peer={:?}", *self.states.peer.borrow());
+            }
+        };
+        let local = peer.local_description().await;
+        let remote = peer.remote_description().await;
         format!(
             "ICE={:?}, peer={:?}, DTLS={:?}, local SDP [{}], remote SDP [{}]",
-            *self.ice_state.borrow(),
-            *self.peer_state.borrow(),
-            *self.dtls_state.borrow(),
+            *self.states.ice.borrow(),
+            *self.states.peer.borrow(),
+            *self.states.dtls.borrow(),
             ice_sdp_summary(local),
             ice_sdp_summary(remote),
         )
@@ -1022,7 +1210,7 @@ impl AudioTrack {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
-            .context("the WebRTC audio track has no active transport")
+            .context("the audio track has no active transport")
     }
 }
 
@@ -1067,7 +1255,7 @@ impl TrackLocal for AudioTrack {
             .binding
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(AudioBinding {
-            context: context.clone(),
+            writer: RtpWriter::WebRtc(context.clone()),
             voice,
             dtmf,
         }));
@@ -1081,7 +1269,7 @@ impl TrackLocal for AudioTrack {
             .unwrap_or_else(|error| error.into_inner());
         if binding
             .as_ref()
-            .is_some_and(|binding| binding.context.id() == context.id())
+            .is_some_and(|binding| matches!(&binding.writer, RtpWriter::WebRtc(writer) if writer.id() == context.id()))
         {
             *binding = None;
         }
@@ -1146,7 +1334,7 @@ impl DtmfEvent {
                 payload_type: dtmf.payload_type,
                 sequence_number,
                 timestamp: self.timestamp,
-                ssrc: binding.context.ssrc(),
+                ssrc: binding.ssrc(),
                 ..Default::default()
             },
             payload: bytes::Bytes::copy_from_slice(&[
@@ -1160,10 +1348,20 @@ impl DtmfEvent {
 }
 
 impl AudioBinding {
+    fn ssrc(&self) -> u32 {
+        match &self.writer {
+            RtpWriter::WebRtc(context) => context.ssrc(),
+            RtpWriter::Classic(connection) => connection.ssrc(),
+        }
+    }
+
     async fn write_rtp(&self, packet: &mut RtpPacket) -> Result<usize> {
-        if let Some(mid) = self.context.mid()
-            && let Some(extension) = self
-                .context
+        let context = match &self.writer {
+            RtpWriter::WebRtc(context) => context,
+            RtpWriter::Classic(connection) => return connection.send_rtp(packet).await,
+        };
+        if let Some(mid) = context.mid()
+            && let Some(extension) = context
                 .header_extensions()
                 .iter()
                 .find(|extension| extension.uri == webrtc::sdp::extmap::SDES_MID_URI)
@@ -1173,7 +1371,7 @@ impl AudioBinding {
                 bytes::Bytes::copy_from_slice(mid.as_bytes()),
             )?;
         }
-        Ok(self.context.write_stream().write_rtp(packet).await?)
+        Ok(context.write_stream().write_rtp(packet).await?)
     }
 }
 
@@ -1311,7 +1509,7 @@ impl MediaPlayer {
     {
         let binding = self.track.binding()?;
         let codec = binding.voice.codec;
-        let ssrc = binding.context.ssrc();
+        let ssrc = binding.ssrc();
         let frame_samples = codec.pcm_rate() as usize / 50;
         let rtp_ticks = codec.rtp_rate() / 50;
         let silence = [0; MAX_FRAME_SAMPLES];
@@ -1379,7 +1577,7 @@ impl MediaPlayer {
                 "could not encode an audio frame"
             );
             let bytes = binding.write_rtp(&mut packet).await?;
-            ensure!(bytes != 0, "the WebRTC audio track has no active transport");
+            ensure!(bytes != 0, "the audio track has no active transport");
             for observer in self
                 .observers
                 .read()
@@ -1561,13 +1759,20 @@ impl ReceiveDecoder {
     }
 }
 
+impl RtpSource {
+    async fn read(&self, buffer: &mut [u8]) -> Result<RtpPacket> {
+        match self {
+            Self::WebRtc(track) => Ok(track.read(buffer).await?.0),
+            Self::Classic(connection) => connection.recv_rtp().await,
+        }
+    }
+}
+
 async fn receive_pcm(
-    track: Arc<TrackRemote>,
+    source: RtpSource,
     stop: CancellationToken,
-    pcm: mpsc::Sender<Vec<i16>>,
-    subscribers: broadcast::WeakSender<Arc<[i16]>>,
+    sink: PcmSink,
     negotiation: AudioNegotiation,
-    observers: RtpObservers,
 ) {
     let pcm_rate = negotiation.primary.codec.pcm_rate();
     let decoders = negotiation
@@ -1590,13 +1795,14 @@ async fn receive_pcm(
     let mut buffer = [0; 1500];
     loop {
         let packet = tokio::select! {
-            packet = track.read(&mut buffer) => packet,
+            packet = source.read(&mut buffer) => packet,
             () = stop.cancelled() => return,
         };
-        let Ok((packet, _)) = packet else {
+        let Ok(packet) = packet else {
             return;
         };
-        for observer in observers
+        for observer in sink
+            .observers
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
@@ -1610,12 +1816,12 @@ async fn receive_pcm(
             && let Some(decoded) = decoder.decode(&packet.payload, pcm_rate)
             && !decoded.is_empty()
         {
-            if let Some(subscribers) = subscribers.upgrade()
+            if let Some(subscribers) = sink.subscribers.upgrade()
                 && subscribers.receiver_count() != 0
             {
                 let _ = subscribers.send(Arc::from(decoded.as_slice()));
             }
-            let _ = pcm.try_send(decoded);
+            let _ = sink.pcm.try_send(decoded);
         }
     }
 }

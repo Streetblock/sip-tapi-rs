@@ -1,4 +1,5 @@
 use std::io::BufReader;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::config::SipConfig;
+use crate::config::{AudioCodec, IceServerConfig, SipConfig};
 use crate::media::Media;
 
 mod tls;
@@ -60,10 +61,10 @@ pub struct SipClient {
     pending: mpsc::Receiver<IncomingCall>,
     call_slot: Arc<Semaphore>,
     stop: CancellationToken,
+    classic_ip: Option<IpAddr>,
 }
 
-/// A classic SIP/TLS registration. This API only handles signaling and rejects calls.
-/// The current softphone uses SIP/WSS for calls with WebRTC media.
+/// A classic SIP/TLS registration for clients that only need signaling.
 pub struct TlsRegistration(SipClient);
 
 impl TlsRegistration {
@@ -107,6 +108,7 @@ pub struct OfferedCall {
     caller: String,
     offer: String,
     pending: Option<IncomingDialog>,
+    classic_ip: Option<IpAddr>,
 }
 
 struct IncomingDialog {
@@ -141,6 +143,38 @@ impl SipClient {
     ) -> Result<Self> {
         ensure!(!password.is_empty(), "SIP_PASSWORD is empty");
         Self::open(config, Some(password), receive_calls, SignalingTarget::Wss).await
+    }
+
+    /// Connect classic SIP/TLS with mandatory SDES-SRTP media for calls.
+    /// This profile requires the `classic-sip` feature and currently negotiates PCMA.
+    pub async fn connect_tls(
+        config: &SipConfig,
+        host: &str,
+        port: u16,
+        password: String,
+        receive_calls: bool,
+    ) -> Result<Self> {
+        ensure!(
+            cfg!(feature = "classic-sip"),
+            "enable the classic-sip Cargo feature"
+        );
+        ensure!(!password.is_empty(), "SIP_PASSWORD is empty");
+        Self::open(
+            config,
+            Some(password),
+            receive_calls,
+            SignalingTarget::Tls { host, port },
+        )
+        .await
+    }
+
+    /// Create a media session matching this client's signaling profile.
+    pub async fn create_media(
+        &self,
+        ice_servers: &[IceServerConfig],
+        codecs: &[AudioCodec],
+    ) -> Result<Media> {
+        create_media(self.classic_ip, ice_servers, codecs).await
     }
 
     /// Open a WSS flow for outbound calls on a service that accepts guest calls.
@@ -183,7 +217,7 @@ impl SipClient {
         } else {
             None
         };
-        let (socket, flow, mut contact) = match target {
+        let (socket, flow, mut contact, classic_ip) = match target {
             SignalingTarget::Wss => {
                 let socket = connect_wss(config).await?;
                 let local_addr = match socket.get_ref() {
@@ -199,7 +233,7 @@ impl SipClient {
                 };
                 let mut contact = Uri::try_from(format!("sip:{}.invalid", make_tag()))?;
                 contact.params.push(Param::Transport(Transport::Ws));
-                (SignalingSocket::Wss(Box::new(socket)), flow, contact)
+                (SignalingSocket::Wss(Box::new(socket)), flow, contact, None)
             }
             SignalingTarget::Tls { host, port } => {
                 let socket = tls::TlsSocket::connect(config, host, port).await?;
@@ -210,7 +244,12 @@ impl SipClient {
                 };
                 let mut contact = Uri::try_from(format!("sip:{local_addr}"))?;
                 contact.params.push(Param::Transport(Transport::Tls));
-                (SignalingSocket::Tls(socket), flow, contact)
+                (
+                    SignalingSocket::Tls(socket),
+                    flow,
+                    contact,
+                    Some(local_addr.ip()),
+                )
             }
         };
         contact.auth = Some(identity.clone());
@@ -369,6 +408,7 @@ impl SipClient {
             pending,
             call_slot,
             stop,
+            classic_ip,
         })
     }
 
@@ -384,6 +424,10 @@ impl SipClient {
         media: Media,
         ringback: impl FnOnce(),
     ) -> Result<Call> {
+        ensure!(
+            media.is_classic() == self.classic_ip.is_some(),
+            "media must match the SIP profile"
+        );
         let permit = Arc::clone(&self.call_slot)
             .try_acquire_owned()
             .context("a call is already active")?;
@@ -423,7 +467,7 @@ impl SipClient {
             loop {
                 tokio::select! {
                     biased;
-                    () = self.stop.cancelled() => bail!("the WSS connection closed during the INVITE"),
+                    () = self.stop.cancelled() => bail!("the SIP connection closed during the INVITE"),
                     () = &mut deadline => bail!("INVITE timed out"),
                     state = states.recv(), if ringback.is_some() => {
                         match state {
@@ -479,7 +523,7 @@ impl SipClient {
                 mut transaction,
                 permit,
             } = tokio::select! {
-                () = self.stop.cancelled() => bail!("the WSS connection was lost while waiting for calls"),
+                () = self.stop.cancelled() => bail!("the SIP connection was lost while waiting for calls"),
                 call = self.pending.recv() => call.context("incoming SIP channel closed")?,
             };
             let offer = match sdp_text(&transaction.original.headers, transaction.original.body()) {
@@ -530,6 +574,7 @@ impl SipClient {
                     guard,
                     permit,
                 }),
+                classic_ip: self.classic_ip,
             };
             if let Some(pending) = &offered.pending {
                 pending.dialog.ringing(None, None)?;
@@ -609,6 +654,14 @@ impl Drop for OutgoingDialog {
 }
 
 impl OfferedCall {
+    pub(crate) async fn create_media(
+        &self,
+        ice_servers: &[IceServerConfig],
+        codecs: &[AudioCodec],
+    ) -> Result<Media> {
+        create_media(self.classic_ip, ice_servers, codecs).await
+    }
+
     pub fn caller(&self) -> &str {
         &self.caller
     }
@@ -639,6 +692,10 @@ impl OfferedCall {
     }
 
     pub async fn answer(mut self, media: Media) -> Result<Call> {
+        ensure!(
+            media.is_classic() == self.classic_ip.is_some(),
+            "media must match the SIP profile"
+        );
         let answer = match media.answer(&self.offer).await {
             Ok(answer) => answer,
             Err(error) => {
@@ -781,6 +838,22 @@ fn dialog_end_reason(dialog: &InviteDialog, stop: &CancellationToken) -> String 
         DialogState::Terminated(_, reason) => format!("SIP {reason:?}"),
         _ if stop.is_cancelled() => "SIP connection closed".into(),
         _ => "SIP dialog notifications closed".into(),
+    }
+}
+
+async fn create_media(
+    classic_ip: Option<IpAddr>,
+    ice_servers: &[IceServerConfig],
+    codecs: &[AudioCodec],
+) -> Result<Media> {
+    if let Some(ip) = classic_ip {
+        ensure!(
+            codecs.contains(&AudioCodec::Pcma),
+            "classic SIP requires PCMA in the codec preferences"
+        );
+        Media::classic(ip).await
+    } else {
+        Media::with_codecs(ice_servers, codecs).await
     }
 }
 

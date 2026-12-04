@@ -28,6 +28,7 @@ const DEFAULT_CODECS: &[AudioCodec] = &[AudioCodec::Opus, AudioCodec::Pcmu, Audi
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SipConfig {
+    #[serde(default)]
     pub wss_url: String,
     pub address: String,
     pub registrar: Option<String>,
