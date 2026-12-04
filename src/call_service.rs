@@ -64,6 +64,11 @@ pub enum Notification {
     },
     ControlError(anyhow::Error),
     DtmfQueued,
+    /// One completed key press received from the remote party.
+    DtmfReceived {
+        id: u32,
+        digit: char,
+    },
 }
 
 pub struct CallService {
@@ -314,6 +319,7 @@ async fn run_media<F: Future<Output = Result<()>>>(
         return Ok(());
     }
     let player = call.media.player();
+    let mut dtmf = call.media.take_dtmf()?;
     let mut audio = std::pin::pin!(start_audio(&mut call.media)?);
     events.publish(State::Connected);
 
@@ -321,6 +327,13 @@ async fn run_media<F: Future<Output = Result<()>>>(
         tokio::select! {
             () = call.ended() => return Ok(()),
             result = &mut audio => return result,
+            digit = dtmf.recv() => match digit {
+                Ok(digit) => (events.notify)(Notification::DtmfReceived { id: events.id, digit }),
+                Err(broadcast::error::RecvError::Lagged(count)) => (events.notify)(
+                    Notification::ControlError(anyhow!("received DTMF queue lagged by {count} events"))
+                ),
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
             action = controls.for_call(events, Some(&player)) => match action {
                 Action::Answer => {}
                 Action::EndCall => return Ok(()),

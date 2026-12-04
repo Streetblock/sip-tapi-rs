@@ -42,7 +42,10 @@ use webrtc::track::track_remote::TrackRemote;
 use crate::config::{AudioCodec, IceServerConfig};
 
 mod classic;
+mod dtmf;
+
 use classic::{ClassicConnection, ClassicMedia};
+use dtmf::DtmfReceiver;
 
 pub const PHONE_RATE: usize = 8_000;
 
@@ -54,6 +57,7 @@ const FRAME_DURATION: Duration = Duration::from_millis(20);
 const MIN_FRAME_SPACING: Duration = Duration::from_millis(19);
 const PCM_INPUT_QUEUE: usize = 6;
 const PCM_RECEIVE_QUEUE: usize = 32;
+const DTMF_RECEIVE_QUEUE: usize = 32;
 const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const DTLS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
 const DTMF_8KHZ_PT: u8 = 101;
@@ -126,7 +130,8 @@ pub struct Media {
     stop: CancellationToken,
     player: MediaPlayer,
     pcm: Option<mpsc::Receiver<Vec<i16>>>,
-    receive: PcmSink,
+    dtmf: Option<broadcast::Receiver<char>>,
+    receive: MediaSink,
     states: MediaStates,
 }
 
@@ -148,9 +153,10 @@ struct MediaStates {
 }
 
 #[derive(Clone)]
-struct PcmSink {
+struct MediaSink {
     pcm: mpsc::Sender<Vec<i16>>,
     subscribers: broadcast::WeakSender<Arc<[i16]>>,
+    dtmf: broadcast::WeakSender<char>,
     observers: RtpObservers,
 }
 
@@ -214,6 +220,7 @@ enum RtpWriter {
     Classic(Arc<ClassicConnection>),
 }
 
+#[derive(Clone, Copy)]
 struct DtmfBinding {
     payload_type: u8,
     events: u16,
@@ -345,21 +352,27 @@ impl Media {
             ssrc as u16,
         );
         let receive_stop = media.stop.clone();
-        let receive_pcm_sink = media.receive.clone();
+        let receive_sink = media.receive.clone();
         let receive_audio = track;
-        pc.on_track(Box::new(move |track, _, _| {
+        pc.on_track(Box::new(move |track, receiver, _| {
             let stop = receive_stop.clone();
-            let sink = receive_pcm_sink.clone();
+            let sink = receive_sink.clone();
             let audio = receive_audio.clone();
             Box::pin(async move {
                 if track.kind() == RTPCodecType::Audio
                     && let Some(negotiation) = audio.negotiation()
                 {
+                    let parameters = receiver.get_parameters().await;
+                    let dtmf = telephone_event_binding(
+                        &parameters.codecs,
+                        negotiation.primary.codec.rtp_rate(),
+                    );
                     tokio::spawn(receive_pcm(
                         RtpSource::WebRtc(track),
                         stop,
                         sink,
                         negotiation,
+                        dtmf,
                     ));
                 }
             })
@@ -414,15 +427,18 @@ impl Media {
         let observers = RtpObservers::default();
         let (sender, pcm) = mpsc::channel(250);
         let (pcm_broadcast, _) = broadcast::channel(PCM_RECEIVE_QUEUE);
-        let receive = PcmSink {
+        let (dtmf_broadcast, remote_dtmf) = broadcast::channel(DTMF_RECEIVE_QUEUE);
+        let receive = MediaSink {
             pcm: sender,
             subscribers: pcm_broadcast.downgrade(),
+            dtmf: dtmf_broadcast.downgrade(),
             observers: observers.clone(),
         };
         let close_stop = stop.clone();
         tokio::spawn(async move {
             close_stop.cancelled().await;
             drop(pcm_broadcast);
+            drop(dtmf_broadcast);
         });
         let (dtmf, dtmf_receiver) = mpsc::channel(8);
         Self {
@@ -441,6 +457,7 @@ impl Media {
             },
             stop,
             pcm: Some(pcm),
+            dtmf: Some(remote_dtmf),
             receive,
             states,
         }
@@ -472,6 +489,14 @@ impl Media {
         self.pcm
             .take()
             .context("the incoming audio receiver was already taken")
+    }
+
+    /// Take the per-call queue of completed DTMF presses received over RTP.
+    /// The receiver reports `Lagged` if the consumer falls behind and closes with the media.
+    pub fn take_dtmf(&mut self) -> Result<broadcast::Receiver<char>> {
+        self.dtmf
+            .take()
+            .context("the DTMF receiver was already taken")
     }
 
     /// Subscribe to decoded mono PCM at the rate returned by `pcm_sample_rate`.
@@ -620,7 +645,7 @@ impl Media {
         let media_state = state.clone();
         let rtp = RtpSource::Classic(connection.clone());
         tokio::spawn(async move {
-            receive_pcm(rtp, media_stop.clone(), sink, negotiation).await;
+            receive_pcm(rtp, media_stop.clone(), sink, negotiation, dtmf).await;
             if !media_stop.is_cancelled() {
                 media_state.send_if_modified(|state| {
                     if *state != PeerConnectionState::Connected {
@@ -1237,20 +1262,7 @@ impl TrackLocal for AudioTrack {
             })
             .ok_or(webrtc::error::Error::ErrUnsupportedCodec)?
             .clone();
-        let dtmf = context
-            .codec_parameters()
-            .iter()
-            .find(|codec| {
-                codec
-                    .capability
-                    .mime_type
-                    .eq_ignore_ascii_case(MIME_TYPE_TELEPHONE_EVENT)
-                    && codec.capability.clock_rate == voice.codec.rtp_rate()
-            })
-            .map(|codec| DtmfBinding {
-                payload_type: codec.payload_type,
-                events: dtmf_event_mask(&codec.capability.sdp_fmtp_line),
-            });
+        let dtmf = telephone_event_binding(context.codec_parameters(), voice.codec.rtp_rate());
         *self
             .binding
             .write()
@@ -1295,6 +1307,25 @@ impl TrackLocal for AudioTrack {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+fn telephone_event_binding(
+    codecs: &[RTCRtpCodecParameters],
+    clock_rate: u32,
+) -> Option<DtmfBinding> {
+    codecs
+        .iter()
+        .find(|codec| {
+            codec
+                .capability
+                .mime_type
+                .eq_ignore_ascii_case(MIME_TYPE_TELEPHONE_EVENT)
+                && codec.capability.clock_rate == clock_rate
+        })
+        .map(|codec| DtmfBinding {
+            payload_type: codec.payload_type,
+            events: dtmf_event_mask(&codec.capability.sdp_fmtp_line),
+        })
 }
 
 fn dtmf_event_mask(fmtp: &str) -> u16 {
@@ -1771,8 +1802,9 @@ impl RtpSource {
 async fn receive_pcm(
     source: RtpSource,
     stop: CancellationToken,
-    sink: PcmSink,
+    sink: MediaSink,
     negotiation: AudioNegotiation,
+    dtmf_binding: Option<DtmfBinding>,
 ) {
     let pcm_rate = negotiation.primary.codec.pcm_rate();
     let decoders = negotiation
@@ -1793,6 +1825,7 @@ async fn receive_pcm(
         }
     };
     let mut buffer = [0; 1500];
+    let mut dtmf = DtmfReceiver::default();
     loop {
         let packet = tokio::select! {
             packet = source.read(&mut buffer) => packet,
@@ -1808,6 +1841,16 @@ async fn receive_pcm(
             .iter()
         {
             observer.on_ingress(&packet);
+        }
+        if let Some(binding) = dtmf_binding
+            && binding.payload_type == packet.header.payload_type
+        {
+            if let Some(sender) = sink.dtmf.upgrade() {
+                for digit in dtmf.receive(&packet, binding.events) {
+                    let _ = sender.send(digit);
+                }
+            }
+            continue;
         }
         if !packet.payload.is_empty()
             && let Some((_, decoder)) = decoders
