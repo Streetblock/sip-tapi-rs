@@ -1,0 +1,46 @@
+Streetblock SIP für Windows x64
+
+1. Sipgate-Gerät vorbereiten
+
+Im Sipgate-Konto das VoIP-Gerät der Mitarbeiterin öffnen. Bei sipgate neo
+findet ihr es unter „Apps und Geräte“. In der klassischen Accountverwaltung
+die Person unter „User“ und dann ihr VoIP-Telefon auswählen. Für den Pilot
+ein Gerät verwenden, das für diesen Rechner vorgesehen ist.
+
+Aus der Geräteansicht braucht ihr die SIP-ID und das SIP-Passwort des Geräts.
+Beispiel für das Format einer SIP-ID ist 1234567e0. Verwendet die Werte aus
+eurem eigenen Gerät. Das Setup setzt den Sipgate-Server für euch ein.
+
+https://help.sipgate.de/cloud-telefonanlage/erste-schritte/alles-fur-den-start-mit-sipgate/wie-konfiguriere-ich-mein-voip-telefon-mit-sipgate
+
+2. Streetblock SIP einrichten
+
+Das ZIP vollständig entpacken. Als Windows-Benutzerin, die später damit
+telefoniert, auf „Setup.cmd“ doppelklicken. Windows kann für die erste
+Registrierung des TAPI-Providers Administratorrechte anfordern. Im Setup
+die SIP-ID und das SIP-Passwort eingeben. Windows speichert das Passwort
+in der Anmeldeinformationsverwaltung der Benutzerin.
+
+Nach der Einrichtung startet Streetblock SIP im Hintergrund und bei jeder
+Windows-Anmeldung. Im Startmenü stehen „Streetblock SIP“ zum Starten und
+„Streetblock SIP beenden“ zum Beenden bereit.
+
+3. Im Büro testen
+
+In Windows das Headset als Standardmikrofon und Standardlautsprecher wählen.
+In Cobra unter Telefonie die TAPI-Leitung „Streetblock SIP“ auswählen. Die
+Sipgate-Echonummer 10005 eignet sich für den ersten Audiotest. Danach einen
+Rückruf auf die für das Gerät eingerichtete Rufnummer annehmen.
+
+Das Startprotokoll liegt unter
+%LOCALAPPDATA%\Streetblock\SipTapi\sip-tapi.log
+Die lokale Kontokonfiguration liegt im selben Ordner. Das ZIP enthält eine
+Beispielkonfiguration mit Platzhalter. Für Sipgate füllt das Setup die
+Konfiguration aus.
+
+Eigener SIP/WSS-Anbieter
+
+Beim ersten Setup kann anstelle der Sipgate-ID die WSS-Adresse eingegeben
+werden, etwa wss://sip.example.net/ws. Danach fragt das Setup nach der SIP-
+Adresse (etwa sip:1001@sip.example.net) und optional nach Authentifizierungsname
+und Registrar. Der Anbieter muss SIP über WSS mit WebRTC-Medien unterstützen.
