@@ -34,11 +34,23 @@ use tokio_util::sync::CancellationToken;
 use crate::config::SipConfig;
 use crate::media::Media;
 
+mod tls;
+
 const REGISTER_EXPIRY: u32 = 600;
 const SIP_TIMEOUT: Duration = Duration::from_secs(15);
 const SDP_CONTENT_TYPE: &str = "application/sdp";
 
 type SipSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+enum SignalingTarget<'a> {
+    Wss,
+    Tls { host: &'a str, port: u16 },
+}
+
+enum SignalingSocket {
+    Wss(Box<SipSocket>),
+    Tls(tls::TlsSocket),
+}
 
 pub struct SipClient {
     dialogs: Arc<DialogLayer>,
@@ -48,6 +60,35 @@ pub struct SipClient {
     pending: mpsc::Receiver<IncomingCall>,
     call_slot: Arc<Semaphore>,
     stop: CancellationToken,
+}
+
+/// A classic SIP/TLS registration. This API only handles signaling and rejects calls.
+/// The current softphone uses SIP/WSS for calls with WebRTC media.
+pub struct TlsRegistration(SipClient);
+
+impl TlsRegistration {
+    /// Register using SIP over TCP/TLS with certificate validation for `host`.
+    /// The account and registrar come from `config`, and `host` identifies the outbound proxy.
+    pub async fn connect(
+        config: &SipConfig,
+        host: &str,
+        port: u16,
+        password: String,
+    ) -> Result<Self> {
+        ensure!(!password.is_empty(), "SIP_PASSWORD is empty");
+        let client = SipClient::open(
+            config,
+            Some(password),
+            false,
+            SignalingTarget::Tls { host, port },
+        )
+        .await?;
+        Ok(Self(client))
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.0.close().await
+    }
 }
 
 struct RegisteredAccount {
@@ -99,18 +140,19 @@ impl SipClient {
         receive_calls: bool,
     ) -> Result<Self> {
         ensure!(!password.is_empty(), "SIP_PASSWORD is empty");
-        Self::open(config, Some(password), receive_calls).await
+        Self::open(config, Some(password), receive_calls, SignalingTarget::Wss).await
     }
 
     /// Open a WSS flow for outbound calls on a service that accepts guest calls.
     pub async fn connect_guest(config: &SipConfig) -> Result<Self> {
-        Self::open(config, None, false).await
+        Self::open(config, None, false, SignalingTarget::Wss).await
     }
 
     async fn open(
         config: &SipConfig,
         password: Option<String>,
         receive_calls: bool,
+        target: SignalingTarget<'_>,
     ) -> Result<Self> {
         let address = if password.is_some() {
             parse_uri(&config.address, "sip.address")?
@@ -141,20 +183,37 @@ impl SipClient {
         } else {
             None
         };
-        let mut contact = Uri::try_from(format!("sip:{}.invalid", make_tag()))?;
+        let (socket, flow, mut contact) = match target {
+            SignalingTarget::Wss => {
+                let socket = connect_wss(config).await?;
+                let local_addr = match socket.get_ref() {
+                    MaybeTlsStream::Rustls(tls) => tls.get_ref().0.local_addr()?,
+                    MaybeTlsStream::NativeTls(tls) => {
+                        tls.get_ref().get_ref().get_ref().local_addr()?
+                    }
+                    _ => bail!("expected a TLS WebSocket"),
+                };
+                let flow = SipAddr {
+                    r#type: Some(Transport::Wss),
+                    addr: local_addr.into(),
+                };
+                let mut contact = Uri::try_from(format!("sip:{}.invalid", make_tag()))?;
+                contact.params.push(Param::Transport(Transport::Ws));
+                (SignalingSocket::Wss(Box::new(socket)), flow, contact)
+            }
+            SignalingTarget::Tls { host, port } => {
+                let socket = tls::TlsSocket::connect(config, host, port).await?;
+                let local_addr = socket.local_addr()?;
+                let flow = SipAddr {
+                    r#type: Some(Transport::Tls),
+                    addr: local_addr.into(),
+                };
+                let mut contact = Uri::try_from(format!("sip:{local_addr}"))?;
+                contact.params.push(Param::Transport(Transport::Tls));
+                (SignalingSocket::Tls(socket), flow, contact)
+            }
+        };
         contact.auth = Some(identity.clone());
-        contact.params.push(Param::Transport(Transport::Ws));
-
-        let socket = connect_wss(config).await?;
-        let local_addr = match socket.get_ref() {
-            MaybeTlsStream::Rustls(tls) => tls.get_ref().0.local_addr()?,
-            MaybeTlsStream::NativeTls(tls) => tls.get_ref().get_ref().get_ref().local_addr()?,
-            _ => bail!("expected a TLS WebSocket"),
-        };
-        let flow = SipAddr {
-            r#type: Some(Transport::Wss),
-            addr: local_addr.into(),
-        };
         let stop = CancellationToken::new();
         let startup = stop.clone().drop_guard();
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
@@ -169,7 +228,7 @@ impl SipClient {
             .await?,
         );
         let mut transport = TransportLayer::new(stop.clone());
-        // All SIP requests stay on the WSS flow, including
+        // All SIP requests stay on the authenticated flow, including
         // requests with a different domain or a Route/Contact received from the peer.
         transport.outbound = Some(flow.clone());
         transport.add_connection(connection.clone());
@@ -184,10 +243,27 @@ impl SipClient {
         let (pending_tx, pending) = mpsc::channel(1);
 
         tokio::spawn(async move { endpoint.serve().await });
-        let ws_stop = stop.clone();
+        let flow_stop = stop.clone();
         tokio::spawn(async move {
-            let _close_flow = ws_stop.clone().drop_guard();
-            let _ = serve_wss(socket, &ws_stop, connection, flow, incoming_tx, outgoing_rx).await;
+            let _close_flow = flow_stop.clone().drop_guard();
+            let _ = match socket {
+                SignalingSocket::Wss(socket) => {
+                    serve_wss(
+                        *socket,
+                        &flow_stop,
+                        connection,
+                        flow,
+                        incoming_tx,
+                        outgoing_rx,
+                    )
+                    .await
+                }
+                SignalingSocket::Tls(socket) => {
+                    socket
+                        .serve(&flow_stop, connection, incoming_tx, outgoing_rx)
+                        .await
+                }
+            };
         });
         let dispatch_stop = stop.clone();
         let dispatch_dialogs = Arc::clone(&dialogs);
@@ -264,7 +340,7 @@ impl SipClient {
                 .into(),
             ]);
             tokio::select! {
-                () = stop.cancelled() => bail!("the WSS connection closed during registration"),
+                () = stop.cancelled() => bail!("the SIP connection closed during registration"),
                 result = register(&mut registration, &registrar, REGISTER_EXPIRY) => result?,
             }
             let registration = Arc::new(Mutex::new(registration));

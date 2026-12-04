@@ -5,14 +5,16 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use rsipstack::dialog::authenticate::verify_digest;
 use rsipstack::sip::{Header, Headers, Method, Request, Response, SipMessage, StatusCode, typed};
+use rsipstack::transport::stream::{SipCodec, SipCodecType};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use sip_tapi_rs::call_service::{CallService, Command, Event, LocalCommand, State};
 use sip_tapi_rs::config::{AudioCodec, Config, SipConfig};
 use sip_tapi_rs::media::{Media, MediaPlayer, PeerConnectionState, RtpObserver, RtpPacket};
-use sip_tapi_rs::sip::{Call, SipClient};
+use sip_tapi_rs::sip::{Call, SipClient, TlsRegistration};
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -20,6 +22,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request as Upgrade, Response as Upgraded};
 use tokio_tungstenite::tungstenite::http::header::{ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use tokio_util::codec::FramedRead;
 use tokio_util::sync::CancellationToken;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
@@ -1264,7 +1267,7 @@ fn check_samples(samples: impl AsRef<[i16]>, expected: i16) {
     );
 }
 
-async fn proxy() -> Result<(SipConfig, TempDir, JoinHandle<Result<[u32; 2]>>)> {
+async fn local_registrar() -> Result<(TcpListener, TlsAcceptor, SipConfig, TempDir)> {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
     let cert_files = tempfile::tempdir()?;
@@ -1290,6 +1293,84 @@ async fn proxy() -> Result<(SipConfig, TempDir, JoinHandle<Result<[u32; 2]>>)> {
         ca_pem: Some(ca),
         system_tls: false,
     };
+    Ok((listener, acceptor, config, cert_files))
+}
+
+#[tokio::test]
+async fn classic_tls_authenticates_and_unregisters_on_one_verified_connection() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, config, _cert_files) = local_registrar().await?;
+        let port = listener.local_addr()?.port();
+        let (client_finished, wait_for_client) = oneshot::channel();
+        let register = async {
+            let untrusted = SipConfig {
+                ca_pem: None,
+                ..config.clone()
+            };
+            assert!(
+                TlsRegistration::connect(&untrusted, "127.0.0.1", port, PASSWORD.into())
+                    .await
+                    .is_err(),
+                "TLS registration accepted an untrusted certificate"
+            );
+            let registration =
+                TlsRegistration::connect(&config, "127.0.0.1", port, PASSWORD.into()).await?;
+            registration.close().await?;
+            let _ = client_finished.send(());
+            Ok::<_, anyhow::Error>(())
+        };
+        let serve = async {
+            let (untrusted, _) = listener.accept().await?;
+            ensure!(
+                acceptor.accept(untrusted).await.is_err(),
+                "TLS client did not reject certificate"
+            );
+            let (trusted, _) = listener.accept().await?;
+            let (reader, mut writer) = tokio::io::split(acceptor.accept(trusted).await?);
+            let mut reader = FramedRead::new(reader, SipCodec::new());
+            let mut authenticated_expirations = Vec::new();
+            while let Some(frame) = reader.next().await.transpose()? {
+                let SipCodecType::Message(SipMessage::Request(request)) = frame else {
+                    anyhow::bail!("expected a bare SIP request over TLS");
+                };
+                assert_eq!(request.method, Method::Register);
+                let response = registration_response(&request, "TLS")?;
+                if response.status_code == StatusCode::OK {
+                    let expires = request
+                        .headers
+                        .iter()
+                        .find_map(|header| match header {
+                            Header::Expires(value) => Some(value.value().parse::<u32>()),
+                            _ => None,
+                        })
+                        .context("missing REGISTER expiration")??;
+                    authenticated_expirations.push(expires);
+                }
+                let wire = response.to_string();
+                let (head, tail) = wire.as_bytes().split_at(wire.len() / 2);
+                writer.write_all(head).await?;
+                writer.flush().await?;
+                writer.write_all(tail).await?;
+                writer.flush().await?;
+                if authenticated_expirations.len() == 2 {
+                    break;
+                }
+            }
+            assert_eq!(authenticated_expirations.as_slice(), [600, 0]);
+            wait_for_client
+                .await
+                .context("client did not receive unregister response")?;
+            Ok(())
+        };
+        tokio::try_join!(register, serve)?;
+        Ok(())
+    })
+    .await
+    .context("classic SIP/TLS registration loopback timed out")?
+}
+
+async fn proxy() -> Result<(SipConfig, TempDir, JoinHandle<Result<[u32; 2]>>)> {
+    let (listener, acceptor, config, cert_files) = local_registrar().await?;
     let proxy = tokio::spawn(async move {
         let (a, _) = listener.accept().await?;
         let (b, _) = listener.accept().await?;
@@ -1336,7 +1417,7 @@ async fn proxy_endpoint(
                 };
                 if let SipMessage::Request(request) = &message {
                     if request.method == Method::Register {
-                        let response = registration_response(request)?;
+                        let response = registration_response(request, "WSS")?;
                         if response.status_code == StatusCode::OK {
                             authenticated += 1;
                         }
@@ -1362,7 +1443,7 @@ async fn proxy_endpoint(
     Ok(authenticated)
 }
 
-fn registration_response(request: &Request) -> Result<Response> {
+fn registration_response(request: &Request, transport: &str) -> Result<Response> {
     ensure!(
         request.uri.to_string() == "sip:registrar.example.invalid",
         "unexpected registrar URI"
@@ -1386,8 +1467,8 @@ fn registration_response(request: &Request) -> Result<Response> {
     for header in request.headers.iter() {
         match header {
             Header::Via(via) => ensure!(
-                via.value().starts_with("SIP/2.0/WSS "),
-                "Via must advertise WSS"
+                via.value().starts_with(&format!("SIP/2.0/{transport} ")),
+                "Via must advertise {transport}"
             ),
             Header::Authorization(auth) => {
                 let digest = typed::Authorization::parse(auth.value())?;
