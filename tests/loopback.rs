@@ -1063,7 +1063,7 @@ async fn check_call_service_dtmf(
 }
 
 #[tokio::test]
-async fn headless_ivr_routes_digits_and_times_out_over_wss() -> Result<()> {
+async fn headless_ivr_interrupts_prompts_and_times_out_over_wss() -> Result<()> {
     timeout(TEST_DEADLINE, async {
         let (sip, _cert_files, proxy) = proxy().await?;
         let bob_sip = SipConfig {
@@ -1085,7 +1085,7 @@ async fn headless_ivr_routes_digits_and_times_out_over_wss() -> Result<()> {
 
 #[cfg(feature = "classic-sip")]
 #[tokio::test]
-async fn headless_ivr_routes_digits_and_times_out_over_tls() -> Result<()> {
+async fn headless_ivr_interrupts_prompts_and_times_out_over_tls() -> Result<()> {
     timeout(TEST_DEADLINE, async {
         let (listener, acceptor, sip, _cert_files) = local_registrar().await?;
         let port = listener.local_addr()?.port();
@@ -1109,6 +1109,9 @@ async fn headless_ivr_routes_digits_and_times_out_over_tls() -> Result<()> {
 
 async fn check_headless_ivr(caller: SipClient, ivr: SipClient, sip: SipConfig) -> Result<()> {
     const WAIT: Duration = Duration::from_secs(2);
+    const PROMPT_LENGTH: Duration = Duration::from_secs(2);
+    const BARGE_IN_DEADLINE: Duration = Duration::from_secs(1);
+    const SAMPLE_RATE: u32 = 8_000;
     const WELCOME: i16 = 3_000;
     const OPTION_ONE: i16 = -5_000;
     let config = Config {
@@ -1117,8 +1120,11 @@ async fn check_headless_ivr(caller: SipClient, ivr: SipClient, sip: SipConfig) -
         audio_codec: Some(AudioCodec::Pcma),
         ice_servers: Vec::new(),
     };
-    let prompts =
-        ivr_menu::Prompts::new((8_000, vec![WELCOME; 640]), (8_000, vec![OPTION_ONE; 640]))?;
+    let prompt_samples = SAMPLE_RATE as usize * PROMPT_LENGTH.as_secs() as usize;
+    let prompts = ivr_menu::Prompts::new(
+        (SAMPLE_RATE, vec![WELCOME; prompt_samples]),
+        (SAMPLE_RATE, vec![OPTION_ONE; prompt_samples]),
+    )?;
     let stop = CancellationToken::new();
     let run = ivr_menu::run(ivr, &config, &prompts, WAIT, stop.clone());
     let drive = async {
@@ -1130,17 +1136,25 @@ async fn check_headless_ivr(caller: SipClient, ivr: SipClient, sip: SipConfig) -
         let press_keys = async {
             check_pcm_signal(&mut ports.output, WELCOME).await?;
             player.queue_dtmf("1")?;
-            loop {
-                let frame = ports.output.recv().await?;
-                if frame.iter().any(|&sample| sample < -256) {
-                    check_samples(frame, OPTION_ONE);
-                    break;
+            timeout(BARGE_IN_DEADLINE, async {
+                loop {
+                    let frame = ports.output.recv().await?;
+                    if frame.iter().any(|&sample| sample < -256) {
+                        check_samples(frame, OPTION_ONE);
+                        break;
+                    }
                 }
-            }
+                for _ in 0..3 {
+                    check_samples(ports.output.recv().await?, OPTION_ONE);
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("1 did not interrupt the welcome prompt")??;
             player.queue_dtmf("#")?;
-            timeout(WAIT / 2, call.ended())
+            timeout(BARGE_IN_DEADLINE, call.ended())
                 .await
-                .context("the IVR did not end the call after #")?;
+                .context("# did not end the call during the option prompt")?;
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
@@ -1164,7 +1178,9 @@ async fn check_headless_ivr(caller: SipClient, ivr: SipClient, sip: SipConfig) -
             WELCOME,
         );
         assert!(
-            timeout(WAIT / 2, idle.ended()).await.is_err(),
+            timeout(PROMPT_LENGTH + WAIT / 2, idle.ended())
+                .await
+                .is_err(),
             "the IVR ended before the digit timeout"
         );
         timeout(WAIT, idle.ended())

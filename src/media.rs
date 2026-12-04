@@ -187,6 +187,7 @@ pub struct MediaPlayer {
 
 struct RtpClock {
     epoch: Instant,
+    next_send_at: Instant,
     sequence: u16,
     dtmf: mpsc::Receiver<Vec<u8>>,
 }
@@ -441,6 +442,7 @@ impl Media {
             drop(dtmf_broadcast);
         });
         let (dtmf, dtmf_receiver) = mpsc::channel(8);
+        let epoch = Instant::now();
         Self {
             transport,
             player: MediaPlayer {
@@ -448,7 +450,8 @@ impl Media {
                 observers,
                 stop: stop.clone(),
                 clock: Arc::new(Mutex::new(RtpClock {
-                    epoch: Instant::now(),
+                    epoch,
+                    next_send_at: epoch,
                     sequence,
                     dtmf: dtmf_receiver,
                 })),
@@ -1553,7 +1556,7 @@ impl MediaPlayer {
         } else {
             None
         };
-        let start = Instant::now();
+        let start = Instant::now().max(clock.next_send_at);
         let mut timestamp = ssrc.wrapping_add(
             (start.duration_since(clock.epoch).as_micros() * u128::from(codec.rtp_rate())
                 / 1_000_000) as u32,
@@ -1607,6 +1610,11 @@ impl MediaPlayer {
                 !packet.payload.is_empty(),
                 "could not encode an audio frame"
             );
+            // The write can protect or send the packet before it finishes. If
+            // playback is dropped, the next prompt must start with a fresh slot.
+            clock.sequence = clock.sequence.wrapping_add(1);
+            clock.next_send_at =
+                (scheduled_at + FRAME_DURATION).max(Instant::now() + MIN_FRAME_SPACING);
             let bytes = binding.write_rtp(&mut packet).await?;
             ensure!(bytes != 0, "the audio track has no active transport");
             for observer in self
@@ -1618,10 +1626,10 @@ impl MediaPlayer {
                 observer.on_egress(&packet);
                 observer.on_send_complete(packet.header.payload_type);
             }
-            clock.sequence = clock.sequence.wrapping_add(1);
             timestamp = timestamp.wrapping_add(rtp_ticks);
             // Stay on the 20 ms grid while limiting catch-up after a late wake.
-            Ok((scheduled_at + FRAME_DURATION).max(Instant::now() + MIN_FRAME_SPACING))
+            clock.next_send_at = clock.next_send_at.max(Instant::now() + MIN_FRAME_SPACING);
+            Ok(clock.next_send_at)
         };
 
         let mut send_at = start;

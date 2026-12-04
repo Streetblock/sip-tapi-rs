@@ -126,7 +126,7 @@ Der Pilot ist für einen Windows-Rechner mit einem vertrauenswürdigen Nutzer vo
 
 ## Telefonmenü ohne Headset
 
-Das Beispiel nimmt eingehende Anrufe an und spielt eine Begrüßung. `1` spielt die zweite Ansage. `#` oder zehn Sekunden ohne Menüauswahl nach einer Ansage beenden den Anruf. Für die Ansagen erwartet das Beispiel Mono-WAV mit 16-Bit-PCM und 8 bis 48 kHz.
+Das Beispiel nimmt eingehende Anrufe an und spielt eine Begrüßung. `1` startet die zweite Ansage und unterbricht dabei eine laufende Ansage. `#` legt auch während der Wiedergabe auf. Ohne Menüauswahl endet der Anruf zehn Sekunden nach der letzten Ansage. Für die Ansagen erwartet das Beispiel Mono-WAV mit 16-Bit-PCM und 8 bis 48 kHz.
 
 ```bash
 cargo run --locked --example ivr -- --config config.local.json --welcome-wav begruessung.wav --option-one-wav option-eins.wav

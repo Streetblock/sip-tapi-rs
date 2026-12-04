@@ -105,21 +105,36 @@ async fn play_menu(
     mut digits: broadcast::Receiver<char>,
     wait: Duration,
 ) -> Result<()> {
-    player.play(welcome).await?;
-    while let Ok(selection) = tokio::time::timeout(wait, wait_for_selection(&mut digits)).await {
-        if !selection? {
-            break;
+    let mut announcement = welcome;
+    loop {
+        let selection = tokio::select! {
+            biased;
+            selection = wait_for_selection(&mut digits) => Some(selection?),
+            played = player.play(announcement) => {
+                played?;
+                tokio::time::timeout(wait, wait_for_selection(&mut digits))
+                    .await
+                    .ok()
+                    .transpose()?
+            }
+        };
+        match selection {
+            Some(MenuAction::PlayOptionOne) => announcement = option_one,
+            Some(MenuAction::Hangup) | None => return Ok(()),
         }
-        player.play(option_one).await?;
     }
-    Ok(())
 }
 
-async fn wait_for_selection(digits: &mut broadcast::Receiver<char>) -> Result<bool> {
+enum MenuAction {
+    PlayOptionOne,
+    Hangup,
+}
+
+async fn wait_for_selection(digits: &mut broadcast::Receiver<char>) -> Result<MenuAction> {
     loop {
         match digits.recv().await? {
-            '1' => return Ok(true),
-            '#' => return Ok(false),
+            '1' => return Ok(MenuAction::PlayOptionOne),
+            '#' => return Ok(MenuAction::Hangup),
             _ => {}
         }
     }
