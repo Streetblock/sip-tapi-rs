@@ -157,6 +157,7 @@ fn report(notification: Notification) {
         Notification::CallError { id, error } => eprintln!("Call {id}: {error:#}"),
         Notification::ControlError(error) => eprintln!("{error:#}"),
         Notification::DtmfQueued => println!("DTMF queued."),
+        Notification::DtmfReceived { id, .. } => println!("Call {id}: DTMF received."),
     }
 }
 

@@ -9,7 +9,7 @@ use rsipstack::sip::{Header, Headers, Method, Request, Response, SipMessage, Sta
 use rsipstack::transport::connection::KEEPALIVE_RESPONSE;
 use rsipstack::transport::stream::{SipCodec, SipCodecType};
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use sip_tapi_rs::call_service::{CallService, Command, Event, LocalCommand, State};
+use sip_tapi_rs::call_service::{CallService, Command, Event, LocalCommand, Notification, State};
 use sip_tapi_rs::config::{AudioCodec, Config, SipConfig};
 use sip_tapi_rs::media::{Media, MediaPlayer, PeerConnectionState, RtpObserver, RtpPacket};
 use sip_tapi_rs::sip::{Call, SipClient, TlsRegistration};
@@ -938,6 +938,125 @@ async fn in_call_dtmf_preserves_the_audio_rtp_stream() -> Result<()> {
     })
     .await
     .context("in-call DTMF loopback timed out")?
+}
+
+#[tokio::test]
+async fn call_service_receives_dtmf_once_per_press_over_wss() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (sip, _cert_files, proxy) = proxy().await?;
+        let bob_sip = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..sip.clone()
+        };
+        let (alice, bob) = tokio::try_join!(
+            SipClient::connect(&sip, PASSWORD.into(), true),
+            SipClient::connect(&bob_sip, PASSWORD.into(), true),
+        )?;
+        check_call_service_dtmf(alice, bob, sip, AudioCodec::Opus).await?;
+        assert_eq!(proxy.await??, [2, 2]);
+        Ok(())
+    })
+    .await
+    .context("WSS DTMF receive loopback timed out")?
+}
+
+#[cfg(feature = "classic-sip")]
+#[tokio::test]
+async fn call_service_receives_dtmf_once_per_press_over_tls() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, sip, _cert_files) = local_registrar().await?;
+        let port = listener.local_addr()?.port();
+        let proxy = tokio::spawn(classic_proxy(listener, acceptor));
+        let bob_sip = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..sip.clone()
+        };
+        let (alice, bob) = tokio::try_join!(
+            SipClient::connect_tls(&sip, "127.0.0.1", port, PASSWORD.into(), true),
+            SipClient::connect_tls(&bob_sip, "127.0.0.1", port, PASSWORD.into(), true),
+        )?;
+        check_call_service_dtmf(alice, bob, sip, AudioCodec::Pcma).await?;
+        assert_eq!(proxy.await??, [2, 2]);
+        Ok(())
+    })
+    .await
+    .context("TLS DTMF receive loopback timed out")?
+}
+
+async fn check_call_service_dtmf(
+    alice: SipClient,
+    mut bob: SipClient,
+    sip: SipConfig,
+    codec: AudioCodec,
+) -> Result<()> {
+    const CALL_ID: u32 = 23;
+    let config = Config {
+        sip,
+        audio_codecs: None,
+        audio_codec: Some(codec),
+        ice_servers: Vec::new(),
+    };
+    let (addressed, addressed_rx) = mpsc::channel(4);
+    let (local, local_rx) = mpsc::channel(4);
+    let (events, _) = broadcast::channel(8);
+    let (pcm_ready, mut pcm_ports) = mpsc::unbounded_channel();
+    let (digit_sender, mut digits) = mpsc::unbounded_channel();
+    let service = CallService::new(addressed_rx, local_rx, events, CancellationToken::new());
+    let run = service.run(
+        alice,
+        &config,
+        |media| {
+            pcm_ready
+                .send(media.subscribe_pcm())
+                .context("DTMF test no longer accepts audio ports")?;
+            Ok(std::future::pending::<Result<()>>())
+        },
+        |notification| {
+            if let Notification::DtmfReceived { id, digit } = notification {
+                let _ = digit_sender.send((id, digit));
+            }
+        },
+    );
+
+    let drive = async {
+        addressed
+            .send(Command::Dial {
+                id: CALL_ID,
+                number: "200".into(),
+            })
+            .await?;
+        let media = bob.create_media(&[], &[codec]).await?;
+        let mut call = bob.answer_next(media).await?;
+        assert_eq!(call.media.audio_codec()?, codec);
+        let mut pcm = pcm_ports
+            .recv()
+            .await
+            .context("missing audio subscription")?;
+        let player = call.media.player();
+        let samples = call.media.pcm_sample_rate()? as usize / 50;
+        let voice = vec![2_000; samples * 40];
+        let expect_digits = async {
+            pcm.recv().await.context("missing audio before DTMF")?;
+            // A different trailing digit detects extra end reports after the second #.
+            player.queue_dtmf("##1")?;
+            for digit in ['#', '#', '1'] {
+                assert_eq!(digits.recv().await, Some((CALL_ID, digit)));
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(player.play(&voice), expect_digits)?;
+        assert!(matches!(
+            digits.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        call.hangup().await?;
+        local.send(LocalCommand::Quit).await?;
+        bob.close().await
+    };
+    tokio::try_join!(run, drive)?;
+    Ok(())
 }
 
 #[tokio::test]
