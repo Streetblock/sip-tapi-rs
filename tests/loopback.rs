@@ -41,6 +41,8 @@ use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirecti
 use webrtc::track::track_local::TrackLocalWriter;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
+#[path = "../examples/ivr/caller.rs"]
+mod ivr_caller;
 #[path = "../examples/ivr/menu.rs"]
 mod ivr_menu;
 
@@ -49,6 +51,8 @@ const NONCE: &str = "local-loopback-nonce";
 const REALM: &str = "example.invalid";
 const TEST_DEADLINE: Duration = Duration::from_secs(45);
 const LEAD_IN_FRAMES: usize = 4;
+const IVR_ALLOWED_DESTINATION: &str = "sip:ivr-allowed@example.invalid";
+const IVR_BLOCKED_DESTINATION: &str = "sip:ivr-blocked@example.invalid";
 
 struct Pair {
     alice: SipClient,
@@ -1063,7 +1067,7 @@ async fn check_call_service_dtmf(
 }
 
 #[tokio::test]
-async fn headless_ivr_interrupts_prompts_and_times_out_over_wss() -> Result<()> {
+async fn headless_ivr_filters_calls_and_interrupts_prompts_over_wss() -> Result<()> {
     timeout(TEST_DEADLINE, async {
         let (sip, _cert_files, proxy) = proxy().await?;
         let bob_sip = SipConfig {
@@ -1075,7 +1079,7 @@ async fn headless_ivr_interrupts_prompts_and_times_out_over_wss() -> Result<()> 
             SipClient::connect(&sip, PASSWORD.into(), false),
             SipClient::connect(&bob_sip, PASSWORD.into(), true),
         )?;
-        check_headless_ivr(caller, ivr, bob_sip).await?;
+        check_headless_ivr(caller, ivr, bob_sip, "+12025550124").await?;
         assert_eq!(proxy.await??, [2, 2]);
         Ok(())
     })
@@ -1085,7 +1089,7 @@ async fn headless_ivr_interrupts_prompts_and_times_out_over_wss() -> Result<()> 
 
 #[cfg(feature = "classic-sip")]
 #[tokio::test]
-async fn headless_ivr_interrupts_prompts_and_times_out_over_tls() -> Result<()> {
+async fn headless_ivr_filters_calls_and_interrupts_prompts_over_tls() -> Result<()> {
     timeout(TEST_DEADLINE, async {
         let (listener, acceptor, sip, _cert_files) = local_registrar().await?;
         let port = listener.local_addr()?.port();
@@ -1099,7 +1103,7 @@ async fn headless_ivr_interrupts_prompts_and_times_out_over_tls() -> Result<()> 
             SipClient::connect_tls(&sip, "127.0.0.1", port, PASSWORD.into(), false),
             SipClient::connect_tls(&bob_sip, "127.0.0.1", port, PASSWORD.into(), true),
         )?;
-        check_headless_ivr(caller, ivr, bob_sip).await?;
+        check_headless_ivr(caller, ivr, bob_sip, "+12025550120..+12025550129").await?;
         assert_eq!(proxy.await??, [2, 2]);
         Ok(())
     })
@@ -1107,7 +1111,12 @@ async fn headless_ivr_interrupts_prompts_and_times_out_over_tls() -> Result<()> 
     .context("TLS IVR loopback timed out")?
 }
 
-async fn check_headless_ivr(caller: SipClient, ivr: SipClient, sip: SipConfig) -> Result<()> {
+async fn check_headless_ivr(
+    caller: SipClient,
+    ivr: SipClient,
+    sip: SipConfig,
+    rule: &str,
+) -> Result<()> {
     const WAIT: Duration = Duration::from_secs(2);
     const PROMPT_LENGTH: Duration = Duration::from_secs(2);
     const BARGE_IN_DEADLINE: Duration = Duration::from_secs(1);
@@ -1125,12 +1134,21 @@ async fn check_headless_ivr(caller: SipClient, ivr: SipClient, sip: SipConfig) -
         (SAMPLE_RATE, vec![WELCOME; prompt_samples]),
         (SAMPLE_RATE, vec![OPTION_ONE; prompt_samples]),
     )?;
+    let allowed_callers = [rule.parse()?];
     let stop = CancellationToken::new();
-    let run = ivr_menu::run(ivr, &config, &prompts, WAIT, stop.clone());
+    let run = ivr_menu::run(ivr, &config, &prompts, WAIT, &allowed_callers, stop.clone());
     let drive = async {
-        let destination = "sip:bob@example.invalid";
         let media = caller.create_media(&[], &[AudioCodec::Pcma]).await?;
-        let mut call = caller.dial(destination, media).await?;
+        let Err(error) = caller.dial(IVR_BLOCKED_DESTINATION, media).await else {
+            anyhow::bail!("an unlisted caller reached the IVR");
+        };
+        assert!(
+            error.to_string().contains("603"),
+            "unexpected IVR decline response: {error:#}"
+        );
+
+        let media = caller.create_media(&[], &[AudioCodec::Pcma]).await?;
+        let mut call = caller.dial(IVR_ALLOWED_DESTINATION, media).await?;
         let player = call.media.player();
         let (mut ports, transmit) = call.media.open_pcm()?;
         let press_keys = async {
@@ -1168,7 +1186,7 @@ async fn check_headless_ivr(caller: SipClient, ivr: SipClient, sip: SipConfig) -
         drop(call);
 
         let media = caller.create_media(&[], &[AudioCodec::Pcma]).await?;
-        let mut idle = caller.dial(destination, media).await?;
+        let mut idle = caller.dial(IVR_ALLOWED_DESTINATION, media).await?;
         check_samples(
             idle.media
                 .take_pcm()?
@@ -1742,9 +1760,10 @@ async fn classic_proxy_endpoint(
                     }
                     SipMessage::Response(response).to_bytes()
                 }
-                Some(SipCodecType::Message(message)) => {
+                Some(SipCodecType::Message(mut message)) => {
                     ensure!(authenticated > 0, "peer has not registered over TLS");
                     check_classic_sdp(&message)?;
+                    rewrite_ivr_caller(&mut message)?;
                     // The other peer may have already deregistered.
                     let _ = other.send(message).await;
                     continue;
@@ -1826,7 +1845,7 @@ async fn proxy_endpoint(
             Some(message) = relay.recv() => socket.send(message).await?,
             wire = socket.next() => {
                 let Some(wire) = wire.transpose()? else { break };
-                let message = match wire {
+                let mut message = match wire {
                     Message::Text(ref text) => SipMessage::try_from(text.as_str())?,
                     Message::Binary(ref bytes) => SipMessage::try_from(bytes.as_ref())?,
                     Message::Close(_) => break,
@@ -1853,11 +1872,39 @@ async fn proxy_endpoint(
                 }
                 // A late transaction ACK can arrive after the other peer
                 // unregisters. This endpoint must still honor its own REGISTER.
+                let wire = if rewrite_ivr_caller(&mut message)? {
+                    Message::Text(message.to_string().into())
+                } else {
+                    wire
+                };
                 let _ = other.send(wire).await;
             }
         }
     }
     Ok(authenticated)
+}
+
+// Let the two-peer IVR fixture present different caller IDs on the same connection.
+fn rewrite_ivr_caller(message: &mut SipMessage) -> Result<bool> {
+    let SipMessage::Request(request) = message else {
+        return Ok(false);
+    };
+    if request.method != Method::Invite {
+        return Ok(false);
+    }
+    let number = match request.uri.to_string().as_str() {
+        IVR_ALLOWED_DESTINATION => "+12025550124",
+        IVR_BLOCKED_DESTINATION => "+12025550130",
+        _ => return Ok(false),
+    };
+    let from = request
+        .headers
+        .iter_mut()
+        .find(|header| matches!(header, Header::From(_)))
+        .context("IVR test INVITE has no From header")?;
+    let uri = format!("sip:{number}@example.invalid").parse()?;
+    *from = typed::From::parse(from.value())?.with_uri(uri).into();
+    Ok(true)
 }
 
 fn registration_response(request: &Request, transport: &str) -> Result<Response> {

@@ -134,6 +134,22 @@ cargo run --locked --example ivr -- --config config.local.json --welcome-wav beg
 
 Das Beispiel liest das Passwort aus `SIP_PASSWORD`. Für SIP/TLS ergänze vor `--` das Feature `--features classic-sip` und nach `--` den Parameter `--sip-tls HOST`. Mit `--timeout-seconds` lässt sich die Wartezeit einstellen. Das Beispiel nimmt Anrufe für das konfigurierte Konto an, bis du es mit `Strg+C` beendest.
 
+Mit `--allow-caller` kannst du die Annahme auf bestimmte Rufnummern beschränken. Wiederhole die Option, um mehrere Regeln zu kombinieren. Die Angabe erfolgt ohne Leerzeichen.
+
+| Regel | Erlaubte Rufnummern |
+| --- | --- |
+| `+12025550142` | Genau diese Rufnummer |
+| `+12025550100..+12025550109` | Der Bereich einschließlich beider Grenzen |
+| `02161555010X` | Jede Nummer mit einer Ziffer anstelle von `X` |
+| `02161*` | Jede Nummer mit `02161` und mindestens einer weiteren Ziffer |
+| `+49*` | Rufnummern, die der Anbieter im internationalen Format mit deutscher Landesvorwahl meldet |
+
+```bash
+cargo run --locked --example ivr -- --config config.local.json --welcome-wav begruessung.wav --option-one-wav option-eins.wav --allow-caller +12025550142 --allow-caller '+49*'
+```
+
+Die Grenzen eines Bereichs müssen gleich viele Ziffern haben und dasselbe Nummernformat benutzen. `+` und `00` gelten bei internationalen Nummern als gleichwertig. Nationale Nummern gibst du so an, wie dein SIP-Anbieter sie liefert, einschließlich der führenden Null. Bei aktivem Filter lehnt das IVR Anrufe ohne passende Rufnummer mit SIP 603 ab. Der Filter wertet die vom Anbieter gemeldete Rufnummer aus. Für eine Authentifizierung braucht es einen eigenen Mechanismus.
+
 ## Lokale Tests
 
 ```bash

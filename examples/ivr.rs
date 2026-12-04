@@ -7,6 +7,8 @@ use sip_tapi_rs::config::Config;
 use sip_tapi_rs::sip::SipClient;
 use tokio_util::sync::CancellationToken;
 
+#[path = "ivr/caller.rs"]
+mod ivr_caller;
 #[path = "ivr/menu.rs"]
 mod menu;
 #[path = "ivr/wav.rs"]
@@ -27,6 +29,10 @@ struct Cli {
     /// Seconds to wait for a key after each announcement.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_seconds: u64,
+    /// Accept callers matching a number, inclusive range, digit mask (X), or prefix (*).
+    /// Repeat to combine rules. Write each rule without spaces.
+    #[arg(long, value_name = "RULE")]
+    allow_caller: Vec<ivr_caller::CallerRule>,
     /// Use classic SIP/TLS with SRTP and the specified outbound proxy.
     #[arg(long, value_name = "HOST")]
     sip_tls: Option<String>,
@@ -72,6 +78,7 @@ async fn main() -> Result<()> {
         &config,
         &prompts,
         Duration::from_secs(cli.timeout_seconds),
+        &cli.allow_caller,
         stop,
     )
     .await

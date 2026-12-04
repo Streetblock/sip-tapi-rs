@@ -9,6 +9,8 @@ use sip_tapi_rs::sip::SipClient;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::ivr_caller::{CallerRule, allows};
+
 pub struct Prompts {
     welcome: Prompt,
     option_one: Prompt,
@@ -55,12 +57,13 @@ impl Prompt {
     }
 }
 
-/// Answer incoming calls and run a fixed menu using the shared call service.
+/// Answer allowed calls and run a fixed menu using the shared call service.
 pub async fn run(
     client: SipClient,
     config: &Config,
     prompts: &Prompts,
     wait: Duration,
+    allowed_callers: &[CallerRule],
     stop: CancellationToken,
 ) -> Result<()> {
     let (commands, addressed) = mpsc::channel(4);
@@ -83,8 +86,13 @@ pub async fn run(
             },
             |notification| match notification {
                 Notification::State(event) if event.state == State::Offering => {
-                    if let Err(error) = commands.try_send(Command::Answer { id: event.id }) {
-                        eprintln!("Call {} could not be answered: {error}", event.id);
+                    let command = if allows(allowed_callers, &event.number) {
+                        Command::Answer { id: event.id }
+                    } else {
+                        Command::Drop { id: event.id }
+                    };
+                    if let Err(error) = commands.try_send(command) {
+                        eprintln!("Could not submit a decision for call {}: {error}", event.id);
                     }
                 }
                 Notification::DtmfReceived { digit, .. } => {
