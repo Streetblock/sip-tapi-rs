@@ -2,9 +2,14 @@
 #include <windows.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <stdio.h>
 #include <wchar.h>
 
 #define STOP_TIMEOUT_MS 40000
+#define RETRY_SIP_EXIT_CODE 75 /* sip-tapi reports a temporary signaling error */
+#define FIRST_RETRY_SECONDS 2
+#define MAX_RETRY_SECONDS 60
+#define STABLE_RUN_MS 120000
 #define NAME_CAPACITY 160
 #define PATH_CAPACITY 32768
 
@@ -90,6 +95,22 @@ static const wchar_t *run_attempt(const wchar_t *directory, const wchar_t *clien
     return exited ? NULL : L"Der Exitcode des SIP-Clients konnte nicht gelesen werden.";
 }
 
+static void log_retry(HANDLE log, unsigned seconds)
+{
+    SYSTEMTIME now;
+    GetSystemTime(&now);
+    char message[128];
+    int length = snprintf(message, sizeof(message),
+                          "[%04u-%02u-%02u %02u:%02u:%02u UTC] SIP reconnect in %u s.\r\n",
+                          (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
+                          (unsigned)now.wHour, (unsigned)now.wMinute, (unsigned)now.wSecond,
+                          seconds);
+    if (length > 0 && length < (int)sizeof(message)) {
+        DWORD written;
+        WriteFile(log, message, (DWORD)length, &written, NULL);
+    }
+}
+
 static const wchar_t *run_client(HANDLE stop)
 {
     static wchar_t directory[PATH_CAPACITY], client[PATH_CAPACITY], log[PATH_CAPACITY];
@@ -104,13 +125,29 @@ static const wchar_t *run_client(HANDLE stop)
         return L"Das Startprotokoll sip-tapi.log konnte nicht geöffnet werden.";
     }
 
-    DWORD code;
-    const wchar_t *error = run_attempt(directory, client, output, stop, &code);
-    CloseHandle(output);
-    if (error || code == 0 || WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) {
-        return error;
+    const wchar_t *error = NULL;
+    unsigned delay = 0;
+    unsigned retry_seconds = FIRST_RETRY_SECONDS;
+    while (WaitForSingleObject(stop, delay) == WAIT_TIMEOUT) {
+        ULONGLONG started = GetTickCount64();
+        DWORD code;
+        error = run_attempt(directory, client, output, stop, &code);
+        if (error || code == 0 || WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+        if (code != RETRY_SIP_EXIT_CODE) {
+            error = L"Der SIP-Client meldet einen Fehler. Details stehen in sip-tapi.log im Installationsordner.";
+            break;
+        }
+        if (GetTickCount64() - started >= STABLE_RUN_MS) {
+            retry_seconds = FIRST_RETRY_SECONDS;
+        }
+        log_retry(output, retry_seconds);
+        delay = retry_seconds * 1000;
+        retry_seconds = min(retry_seconds * 2, MAX_RETRY_SECONDS);
     }
-    return L"Der SIP-Client meldet einen Fehler. Details stehen in sip-tapi.log im Installationsordner.";
+    CloseHandle(output);
+    return error;
 }
 
 static BOOL stop_client(HANDLE lock, HANDLE stop, DWORD lock_state)

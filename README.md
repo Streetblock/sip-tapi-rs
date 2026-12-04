@@ -84,6 +84,8 @@ Für einen eigenen SIP/WSS-Anbieter gib bei der Ersteinrichtung dessen `wss://`-
 
 **Streetblock SIP** startet den Client im Hintergrund. **Streetblock SIP beenden** meldet ihn bei Sipgate ab. `Setup.cmd` aktiviert den Start bei der Windows-Anmeldung. Bei manueller Einrichtung lässt er sich mit `-Autostart` aktivieren. Das SIP-Passwort änderst du durch erneutes Ausführen des Einrichters. Das Protokoll liegt unter `%LOCALAPPDATA%\Streetblock\SipTapi\sip-tapi.log`.
 
+Nach einem vorübergehenden Verbindungsfehler meldet sich der Hintergrundclient automatisch erneut an. Die Pause zwischen Versuchen wächst bis auf eine Minute. **Streetblock SIP beenden** bricht auch einen ausstehenden Wiederanmeldeversuch ab.
+
 Für einen ersten ausgehenden TAPI-Test starte den Client und führe in einer zweiten PowerShell Folgendes aus.
 
 ```powershell

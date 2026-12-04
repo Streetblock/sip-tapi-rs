@@ -25,6 +25,9 @@ Nach der Einrichtung startet Streetblock SIP im Hintergrund und bei jeder
 Windows-Anmeldung. Im Startmenü stehen „Streetblock SIP“ zum Starten und
 „Streetblock SIP beenden“ zum Beenden bereit.
 
+Nach einer vorübergehenden Verbindungstrennung versucht Streetblock SIP
+automatisch, sich erneut anzumelden.
+
 3. Im Büro testen
 
 In Windows das Headset als Standardmikrofon und Standardlautsprecher wählen.
