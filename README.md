@@ -54,6 +54,20 @@ cargo run --locked --features headset --bin sip-tapi -- --config config.local.js
 
 In diesem Modus verbindet sich der Client ohne SIP-Anmeldung mit der konfigurierten WSS-Gegenstelle und beendet sich nach dem Anruf.
 
+### Klassisches SIP/TLS mit SRTP ausprobieren
+
+Das optionale Profil verwendet SIP/TLS zum Outbound-Proxy und PCMA mit SDES-SRTP für Audio. PCMA muss in den Codec-Einstellungen enthalten sein. Der Client verwendet denselben SIP-Login, dieselbe Konsolensteuerung und dieselbe TAPI-Anbindung.
+
+```bash
+cargo run --locked --features headset,classic-sip --bin sip-tapi -- --config config.local.json --sip-tls sip.sipgate.de
+```
+
+Der TLS-Standardport ist `5061`. Ein anderer Port lässt sich mit `--sip-tls-port` setzen. Das Profil verwendet die lokale IP der TLS-Verbindung im SDP und sendet Medien an die ausgehandelten UDP-Endpunkte. SIP/WSS bleibt die Standardeinstellung. [SIP-Konfiguration bei Sipgate](https://help.sipgate.de/cloud-telefonanlage/erste-schritte/konfigurationsanleitungen/konfiguration-von-endgeraeten)
+
+Im Sipgate-Pilot unter Windows hinter NAT funktionierte die ausgehende Cobra-Klickwahl. Beim Rückruf zeigte Cobra die Rufnummer an, übertrug A-law-Audio in beide Richtungen und gab die Leitung nach dem Auflegen wieder frei. Im Echotest `10005` begann die Wiedergabe des Testsatzes direkt nach der Raute.
+
+Das Feature begrenzt `tracing` auf INFO und höher. Die verwendete SIP-Bibliothek kann bei DEBUG und TRACE ganze SIP-Nachrichten einschließlich der SDES-Schlüssel ausgeben.
+
 ## Unter Windows
 
 Für die Einrichtung auf einem Windows-x64-Rechner gehören `Setup-SipTapi.ps1`, `sip-tapi.exe`, `tapi-probe.exe` und `StreetblockSipTapi.tsp` in denselben Ordner. Öffne dort als der Benutzer, der später telefoniert, eine normale PowerShell und starte den Einrichter.
@@ -117,3 +131,5 @@ cargo test --locked --features headset
 ```
 
 Die Loopback-Tests verwenden einen lokalen SIP/WSS-Server und temporäre Zertifikate. Sie benötigen kein SIP-Konto. Die Tests für den Audiopfad arbeiten mit synthetischen Samples.
+
+Mit `cargo test --locked --features classic-sip` läuft zusätzlich ein PCMA-Anruf über lokales SIP/TLS und SRTP.

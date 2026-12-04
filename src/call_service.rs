@@ -235,7 +235,9 @@ async fn dial<F: Future<Output = Result<()>>>(
 ) -> Result<()> {
     events.publish(State::Dialing);
     let setup = async {
-        let media = Media::with_codecs(&config.ice_servers, config.codec_preferences()?).await?;
+        let media = client
+            .create_media(&config.ice_servers, config.codec_preferences()?)
+            .await?;
         client
             .dial_with_ringback(destination, media, || events.publish(State::Ringback))
             .await
@@ -272,7 +274,9 @@ async fn handle_offer<F: Future<Output = Result<()>>>(
         return offer.reject();
     }
     let setup = async move {
-        let media = Media::with_codecs(&config.ice_servers, config.codec_preferences()?).await?;
+        let media = offer
+            .create_media(&config.ice_servers, config.codec_preferences()?)
+            .await?;
         offer.answer(media).await
     };
     connect_and_run(setup, controls, call, start_audio).await

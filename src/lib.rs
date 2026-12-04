@@ -7,3 +7,4 @@ pub mod cti;
 pub mod headset;
 pub mod media;
 pub mod sip;
+pub mod srtp;

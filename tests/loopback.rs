@@ -5,14 +5,18 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use rsipstack::dialog::authenticate::verify_digest;
 use rsipstack::sip::{Header, Headers, Method, Request, Response, SipMessage, StatusCode, typed};
+#[cfg(feature = "classic-sip")]
+use rsipstack::transport::connection::KEEPALIVE_RESPONSE;
+use rsipstack::transport::stream::{SipCodec, SipCodecType};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use sip_tapi_rs::call_service::{CallService, Command, Event, LocalCommand, State};
 use sip_tapi_rs::config::{AudioCodec, Config, SipConfig};
 use sip_tapi_rs::media::{Media, MediaPlayer, PeerConnectionState, RtpObserver, RtpPacket};
-use sip_tapi_rs::sip::{Call, SipClient};
+use sip_tapi_rs::sip::{Call, SipClient, TlsRegistration};
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -20,6 +24,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request as Upgrade, Response as Upgraded};
 use tokio_tungstenite::tungstenite::http::header::{ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use tokio_util::codec::FramedRead;
 use tokio_util::sync::CancellationToken;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
@@ -1245,7 +1250,7 @@ async fn check_pcm_signal(
 ) -> Result<()> {
     loop {
         let frame = audio.recv().await?;
-        if frame.iter().any(|&sample| sample != 0) {
+        if frame.iter().any(|&sample| sample.unsigned_abs() >= 256) {
             check_samples(frame, expected);
             return Ok(());
         }
@@ -1264,7 +1269,7 @@ fn check_samples(samples: impl AsRef<[i16]>, expected: i16) {
     );
 }
 
-async fn proxy() -> Result<(SipConfig, TempDir, JoinHandle<Result<[u32; 2]>>)> {
+async fn local_registrar() -> Result<(TcpListener, TlsAcceptor, SipConfig, TempDir)> {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
     let cert_files = tempfile::tempdir()?;
@@ -1290,6 +1295,246 @@ async fn proxy() -> Result<(SipConfig, TempDir, JoinHandle<Result<[u32; 2]>>)> {
         ca_pem: Some(ca),
         system_tls: false,
     };
+    Ok((listener, acceptor, config, cert_files))
+}
+
+#[tokio::test]
+async fn classic_tls_authenticates_and_unregisters_on_one_verified_connection() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, config, _cert_files) = local_registrar().await?;
+        let port = listener.local_addr()?.port();
+        let (client_finished, wait_for_client) = oneshot::channel();
+        let register = async {
+            let untrusted = SipConfig {
+                ca_pem: None,
+                ..config.clone()
+            };
+            assert!(
+                TlsRegistration::connect(&untrusted, "127.0.0.1", port, PASSWORD.into())
+                    .await
+                    .is_err(),
+                "TLS registration accepted an untrusted certificate"
+            );
+            let registration =
+                TlsRegistration::connect(&config, "127.0.0.1", port, PASSWORD.into()).await?;
+            registration.close().await?;
+            let _ = client_finished.send(());
+            Ok::<_, anyhow::Error>(())
+        };
+        let serve = async {
+            let (untrusted, _) = listener.accept().await?;
+            ensure!(
+                acceptor.accept(untrusted).await.is_err(),
+                "TLS client did not reject certificate"
+            );
+            let (trusted, _) = listener.accept().await?;
+            let (reader, mut writer) = tokio::io::split(acceptor.accept(trusted).await?);
+            let mut reader = FramedRead::new(reader, SipCodec::new());
+            let mut authenticated_expirations = Vec::new();
+            while let Some(frame) = reader.next().await.transpose()? {
+                let SipCodecType::Message(SipMessage::Request(request)) = frame else {
+                    anyhow::bail!("expected a bare SIP request over TLS");
+                };
+                assert_eq!(request.method, Method::Register);
+                let response = registration_response(&request, "TLS")?;
+                if response.status_code == StatusCode::OK {
+                    let expires = request
+                        .headers
+                        .iter()
+                        .find_map(|header| match header {
+                            Header::Expires(value) => Some(value.value().parse::<u32>()),
+                            _ => None,
+                        })
+                        .context("missing REGISTER expiration")??;
+                    authenticated_expirations.push(expires);
+                }
+                let wire = response.to_string();
+                let (head, tail) = wire.as_bytes().split_at(wire.len() / 2);
+                writer.write_all(head).await?;
+                writer.flush().await?;
+                writer.write_all(tail).await?;
+                writer.flush().await?;
+                if authenticated_expirations.len() == 2 {
+                    break;
+                }
+            }
+            assert_eq!(authenticated_expirations.as_slice(), [600, 0]);
+            wait_for_client
+                .await
+                .context("client did not receive unregister response")?;
+            Ok(())
+        };
+        tokio::try_join!(register, serve)?;
+        Ok(())
+    })
+    .await
+    .context("classic SIP/TLS registration loopback timed out")?
+}
+
+#[tokio::test]
+#[cfg(feature = "classic-sip")]
+async fn classic_sip_tls_call_carries_pcma_and_dtmf_over_srtp() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, config, cert_files) = local_registrar().await?;
+        let port = listener.local_addr()?.port();
+        let proxy = tokio::spawn(classic_proxy(listener, acceptor));
+        let bob_config = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..config.clone()
+        };
+        let (alice, mut bob) = tokio::try_join!(
+            SipClient::connect_tls(&config, "127.0.0.1", port, PASSWORD.into(), false),
+            SipClient::connect_tls(&bob_config, "127.0.0.1", port, PASSWORD.into(), true),
+        )?;
+        let (alice_media, bob_media) = tokio::try_join!(
+            alice.create_media(&[], &[AudioCodec::Pcma]),
+            bob.create_media(&[], &[AudioCodec::Pcma]),
+        )?;
+        let (rtp_sender, mut rtp_packets) = mpsc::unbounded_channel();
+        bob_media.observe_rtp(Arc::new(IncomingRtp(rtp_sender)));
+        let (alice_call, bob_call) = tokio::try_join!(
+            alice.dial("sip:bob@example.invalid", alice_media),
+            bob.answer_next(bob_media),
+        )?;
+        let pair = Pair {
+            alice,
+            bob,
+            alice_call,
+            bob_call,
+            proxy,
+            guest_caller: false,
+            _cert_files: cert_files,
+        };
+        assert_eq!(pair.alice_call.media.audio_codec()?, AudioCodec::Pcma);
+        assert_eq!(pair.bob_call.media.audio_codec()?, AudioCodec::Pcma);
+        let (mut alice_pcm, alice_driver) = pair.alice_call.media.open_pcm()?;
+        let (mut bob_pcm, bob_driver) = pair.bob_call.media.open_pcm()?;
+        assert_eq!(alice_pcm.sample_rate, 8_000);
+        assert_eq!(bob_pcm.sample_rate, 8_000);
+        let exchange = async {
+            alice_pcm.input.send(vec![3_000; 160 * 3]).await?;
+            bob_pcm.input.send(vec![-5_000; 160 * 3]).await?;
+            tokio::try_join!(
+                check_pcm_signal(&mut alice_pcm.output, -5_000),
+                check_pcm_signal(&mut bob_pcm.output, 3_000),
+            )?;
+
+            pair.alice_call.media.player().queue_dtmf("#")?;
+            loop {
+                let packet = rtp_packets.recv().await.context("missing classic RTP")?;
+                if packet.header.payload_type != 101 {
+                    continue;
+                }
+                assert_eq!(packet.payload.len(), 4);
+                assert_eq!(packet.payload[0], 11, "expected the # event");
+                if packet.payload[1] & 0x80 != 0 {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = exchange => result,
+                result = alice_driver => {
+                    result?;
+                    anyhow::bail!("Alice's classic audio driver terminated during the call")
+                }
+                result = bob_driver => {
+                    result?;
+                    anyhow::bail!("Bob's classic audio driver terminated during the call")
+                }
+            }
+        })
+        .await
+        .context("classic SRTP audio and DTMF exchange timed out")??;
+        pair.finish().await
+    })
+    .await
+    .context("classic SIP/TLS call loopback timed out")?
+}
+
+#[cfg(feature = "classic-sip")]
+async fn classic_proxy(listener: TcpListener, acceptor: TlsAcceptor) -> Result<[u32; 2]> {
+    let (a, _) = listener.accept().await?;
+    let (b, _) = listener.accept().await?;
+    let (send_a, recv_a) = mpsc::channel(16);
+    let (send_b, recv_b) = mpsc::channel(16);
+    let (a, b) = tokio::try_join!(
+        classic_proxy_endpoint(a, acceptor.clone(), send_b, recv_a),
+        classic_proxy_endpoint(b, acceptor, send_a, recv_b),
+    )?;
+    Ok([a, b])
+}
+
+#[cfg(feature = "classic-sip")]
+async fn classic_proxy_endpoint(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    other: mpsc::Sender<SipMessage>,
+    mut relay: mpsc::Receiver<SipMessage>,
+) -> Result<u32> {
+    let (reader, mut writer) = tokio::io::split(acceptor.accept(stream).await?);
+    let mut reader = FramedRead::new(reader, SipCodec::new());
+    let mut authenticated = 0;
+    loop {
+        let wire = tokio::select! {
+            Some(message) = relay.recv() => message.to_bytes(),
+            frame = reader.next() => match frame.transpose()? {
+                Some(SipCodecType::Message(SipMessage::Request(request))) if request.method == Method::Register => {
+                    let response = registration_response(&request, "TLS")?;
+                    if response.status_code == StatusCode::OK {
+                        authenticated += 1;
+                    }
+                    SipMessage::Response(response).to_bytes()
+                }
+                Some(SipCodecType::Message(message)) => {
+                    ensure!(authenticated > 0, "peer has not registered over TLS");
+                    check_classic_sdp(&message)?;
+                    // The other peer may have already deregistered.
+                    let _ = other.send(message).await;
+                    continue;
+                }
+                Some(SipCodecType::KeepaliveRequest) => KEEPALIVE_RESPONSE.to_vec(),
+                Some(SipCodecType::KeepaliveResponse) => continue,
+                None => break,
+            }
+        };
+        writer.write_all(&wire).await?;
+        writer.flush().await?;
+    }
+    Ok(authenticated)
+}
+
+#[cfg(feature = "classic-sip")]
+fn check_classic_sdp(message: &SipMessage) -> Result<()> {
+    let body = match message {
+        SipMessage::Request(request) => request.body(),
+        SipMessage::Response(response) => response.body(),
+    };
+    if !body.is_empty() {
+        let sdp = std::str::from_utf8(body).context("invalid classic SDP encoding")?;
+        let mut audio = sdp
+            .lines()
+            .find_map(|line| line.strip_prefix("m=audio "))
+            .context("classic SDP has no audio stream")?
+            .split_ascii_whitespace();
+        ensure!(
+            audio.nth(1) == Some("RTP/SAVP"),
+            "classic audio must use RTP/SAVP"
+        );
+        ensure!(audio.any(|pt| pt == "8"), "classic SDP must offer PCMA");
+        ensure!(
+            sdp.lines().any(|line| line.starts_with("a=crypto:")),
+            "classic SDP must negotiate SRTP keys"
+        );
+    }
+    Ok(())
+}
+
+async fn proxy() -> Result<(SipConfig, TempDir, JoinHandle<Result<[u32; 2]>>)> {
+    let (listener, acceptor, config, cert_files) = local_registrar().await?;
     let proxy = tokio::spawn(async move {
         let (a, _) = listener.accept().await?;
         let (b, _) = listener.accept().await?;
@@ -1336,7 +1581,7 @@ async fn proxy_endpoint(
                 };
                 if let SipMessage::Request(request) = &message {
                     if request.method == Method::Register {
-                        let response = registration_response(request)?;
+                        let response = registration_response(request, "WSS")?;
                         if response.status_code == StatusCode::OK {
                             authenticated += 1;
                         }
@@ -1362,7 +1607,7 @@ async fn proxy_endpoint(
     Ok(authenticated)
 }
 
-fn registration_response(request: &Request) -> Result<Response> {
+fn registration_response(request: &Request, transport: &str) -> Result<Response> {
     ensure!(
         request.uri.to_string() == "sip:registrar.example.invalid",
         "unexpected registrar URI"
@@ -1386,8 +1631,8 @@ fn registration_response(request: &Request) -> Result<Response> {
     for header in request.headers.iter() {
         match header {
             Header::Via(via) => ensure!(
-                via.value().starts_with("SIP/2.0/WSS "),
-                "Via must advertise WSS"
+                via.value().starts_with(&format!("SIP/2.0/{transport} ")),
+                "Via must advertise {transport}"
             ),
             Header::Authorization(auth) => {
                 let digest = typed::Authorization::parse(auth.value())?;
