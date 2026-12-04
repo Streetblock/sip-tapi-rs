@@ -124,6 +124,16 @@ Zur Deinstallation den Client und die TAPI-Anwendung beenden und `tapi-probe.exe
 
 Der Pilot ist für einen Windows-Rechner mit einem vertrauenswürdigen Nutzer vorgesehen. Die Named Pipe ist rechnerlokal und gibt dem Nutzer des Clients sowie den lokalen Dienstkonten `NetworkService` und `LocalSystem` Zugriff. Der Provider verwendet einen festen Pipe-Namen. Für einen freigegebenen Mehrbenutzer- oder Terminalserver muss die Identität des Pipe-Servers zusätzlich geprüft und die Leitung pro Sitzung zugeordnet werden.
 
+## Telefonmenü ohne Headset
+
+Das Beispiel nimmt eingehende Anrufe an und spielt eine Begrüßung. `1` spielt die zweite Ansage. `#` oder zehn Sekunden ohne Menüauswahl nach einer Ansage beenden den Anruf. Für die Ansagen erwartet das Beispiel Mono-WAV mit 16-Bit-PCM und 8 bis 48 kHz.
+
+```bash
+cargo run --locked --example ivr -- --config config.local.json --welcome-wav begruessung.wav --option-one-wav option-eins.wav
+```
+
+Das Beispiel liest das Passwort aus `SIP_PASSWORD`. Für SIP/TLS ergänze vor `--` das Feature `--features classic-sip` und nach `--` den Parameter `--sip-tls HOST`. Mit `--timeout-seconds` lässt sich die Wartezeit einstellen. Das Beispiel nimmt Anrufe für das konfigurierte Konto an, bis du es mit `Strg+C` beendest.
+
 ## Lokale Tests
 
 ```bash

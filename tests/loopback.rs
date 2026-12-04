@@ -41,6 +41,9 @@ use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirecti
 use webrtc::track::track_local::TrackLocalWriter;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
+#[path = "../examples/ivr/menu.rs"]
+mod ivr_menu;
+
 const PASSWORD: &str = "loopback-secret";
 const NONCE: &str = "local-loopback-nonce";
 const REALM: &str = "example.invalid";
@@ -1054,6 +1057,121 @@ async fn check_call_service_dtmf(
         call.hangup().await?;
         local.send(LocalCommand::Quit).await?;
         bob.close().await
+    };
+    tokio::try_join!(run, drive)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn headless_ivr_routes_digits_and_times_out_over_wss() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (sip, _cert_files, proxy) = proxy().await?;
+        let bob_sip = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..sip.clone()
+        };
+        let (caller, ivr) = tokio::try_join!(
+            SipClient::connect(&sip, PASSWORD.into(), false),
+            SipClient::connect(&bob_sip, PASSWORD.into(), true),
+        )?;
+        check_headless_ivr(caller, ivr, bob_sip).await?;
+        assert_eq!(proxy.await??, [2, 2]);
+        Ok(())
+    })
+    .await
+    .context("WSS IVR loopback timed out")?
+}
+
+#[cfg(feature = "classic-sip")]
+#[tokio::test]
+async fn headless_ivr_routes_digits_and_times_out_over_tls() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, sip, _cert_files) = local_registrar().await?;
+        let port = listener.local_addr()?.port();
+        let proxy = tokio::spawn(classic_proxy(listener, acceptor));
+        let bob_sip = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..sip.clone()
+        };
+        let (caller, ivr) = tokio::try_join!(
+            SipClient::connect_tls(&sip, "127.0.0.1", port, PASSWORD.into(), false),
+            SipClient::connect_tls(&bob_sip, "127.0.0.1", port, PASSWORD.into(), true),
+        )?;
+        check_headless_ivr(caller, ivr, bob_sip).await?;
+        assert_eq!(proxy.await??, [2, 2]);
+        Ok(())
+    })
+    .await
+    .context("TLS IVR loopback timed out")?
+}
+
+async fn check_headless_ivr(caller: SipClient, ivr: SipClient, sip: SipConfig) -> Result<()> {
+    const WAIT: Duration = Duration::from_secs(2);
+    const WELCOME: i16 = 3_000;
+    const OPTION_ONE: i16 = -5_000;
+    let config = Config {
+        sip,
+        audio_codecs: None,
+        audio_codec: Some(AudioCodec::Pcma),
+        ice_servers: Vec::new(),
+    };
+    let prompts =
+        ivr_menu::Prompts::new((8_000, vec![WELCOME; 640]), (8_000, vec![OPTION_ONE; 640]))?;
+    let stop = CancellationToken::new();
+    let run = ivr_menu::run(ivr, &config, &prompts, WAIT, stop.clone());
+    let drive = async {
+        let destination = "sip:bob@example.invalid";
+        let media = caller.create_media(&[], &[AudioCodec::Pcma]).await?;
+        let mut call = caller.dial(destination, media).await?;
+        let player = call.media.player();
+        let (mut ports, transmit) = call.media.open_pcm()?;
+        let press_keys = async {
+            check_pcm_signal(&mut ports.output, WELCOME).await?;
+            player.queue_dtmf("1")?;
+            loop {
+                let frame = ports.output.recv().await?;
+                if frame.iter().any(|&sample| sample < -256) {
+                    check_samples(frame, OPTION_ONE);
+                    break;
+                }
+            }
+            player.queue_dtmf("#")?;
+            timeout(WAIT / 2, call.ended())
+                .await
+                .context("the IVR did not end the call after #")?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            result = press_keys => result?,
+            result = transmit => {
+                result?;
+                anyhow::bail!("caller audio ended before the IVR test finished");
+            }
+        }
+        drop(call);
+
+        let media = caller.create_media(&[], &[AudioCodec::Pcma]).await?;
+        let mut idle = caller.dial(destination, media).await?;
+        check_samples(
+            idle.media
+                .take_pcm()?
+                .recv()
+                .await
+                .context("missing welcome audio before timeout")?,
+            WELCOME,
+        );
+        assert!(
+            timeout(WAIT / 2, idle.ended()).await.is_err(),
+            "the IVR ended before the digit timeout"
+        );
+        timeout(WAIT, idle.ended())
+            .await
+            .context("the IVR did not end the idle call")?;
+        stop.cancel();
+        caller.close().await
     };
     tokio::try_join!(run, drive)?;
     Ok(())
