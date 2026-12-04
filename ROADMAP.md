@@ -6,7 +6,7 @@ Die erste Ausbaustufe ist ein geräteunabhängiger Telefonie-Kern, den CLI, Wind
 
 | Bereich | Vorhanden und geprüft |
 | --- | --- |
-| SIP und Medien | Registrierung über SIP/WSS, Gastanrufe, ein aktiver Anruf, manuelles Annehmen und Auflegen. WebRTC baut ICE und DTLS-SRTP auf. Lokale SIP/WSS-Tests decken aus- und eingehende Anrufe ab. Klassisches SIP und der zugehörige Medienpfad sind geplant. [SIP](src/sip.rs) · [Loopback-Tests](tests/loopback.rs) |
+| SIP und Medien | Registrierung über SIP/WSS, Gastanrufe, ein aktiver Anruf, manuelles Annehmen und Auflegen. WebRTC baut ICE und DTLS-SRTP auf. Das optionale SIP/TLS-Profil mit SDES-SRTP wurde im Sipgate-Pilot mit Cobra unter Windows geprüft. Lokale Tests decken aus- und eingehende Anrufe für beide Profile ab. [SIP](src/sip.rs) · [Loopback-Tests](tests/loopback.rs) |
 | Codecs | Opus, PCMU und PCMA. G.722 ist ein wählbarer HD-Fallback. Der Sipgate-Echotest an `10005` hat Opus ausgehandelt, und das Echo kam zurück. G.722 wurde bidirektional im lokalen Test geprüft. [Konfiguration](src/config.rs) · [Loopback-Tests](tests/loopback.rs) |
 | DTMF | Senden über die Rust-Konsole mit ausgehandeltem `telephone-event`. Lokale Tests prüfen den 8-kHz- und den 48-kHz-RTP-Takt und die Rückkehr zur Sprache. [Medien](src/media.rs) · [Loopback-Tests](tests/loopback.rs) |
 | TAPI | Der Windows-Provider stellt `Streetblock SIP` bereit. Klickwahl und die Annahme mit Audio in beide Richtungen wurden mit Cobra und Sipgate im Pilot erprobt. Die Live-Abnahme des neuen Audiopfads steht aus. [Provider](windows/provider.c) · [TAPI-Probe](windows/tapi_probe.c) |
@@ -21,7 +21,7 @@ Die Reihenfolge richtet sich nach dem Nutzen für Cobra und danach, wie viele Fu
 | Parallel zur Basis | Cobra und TAPI im Live-Pilot | Hoch für den unmittelbaren Einsatz. Klickwahl, Rufnummernzuordnung und verfügbare Gesprächsaktionen prüfen. | Windows-Adapter · mittel |
 | 1 | Gemeinsamer Gesprächsdienst und Wiederverbindung | Hoch. CLI, TAPI und Automatisierung teilen dieselben Gesprächszustände, Fehler und Aufräumregeln. | Kern · groß |
 | 2 | Getaktete PCM-Ein- und -Ausgänge | Hoch. Ermöglicht einen Betrieb ohne Audiogerät und schafft die Grundlage für Ansagen, Mithören, Mischung und zuverlässige Tastentöne. | Kern · groß |
-| Nach PCM-Abnahme | Klassisches SIP für native Desktop-Clients | Hoch. SIP/TLS mit SRTP als bevorzugtes Profil für Sipgate erproben. SIP/WSS mit WebRTC bleibt als eigenes Profil auswählbar. | SIP-Transport und Medienadapter · groß |
+| Windows-Pilot abgenommen | Klassisches SIP für native Desktop-Clients | Hoch. SIP/TLS mit SRTP ist als Profil auswählbar. Nach breiterer Erprobung als Desktop-Standard bewerten. | SIP-Transport und Medienadapter · groß |
 | 3 | DTMF empfangen und ein festes Telefonmenü | Hoch. Ein kleines IVR erprobt Steuerung, Ansagen und Tasteneingabe als zusammenhängenden Ablauf. | DTMF im Kern · IVR als Adapter · mittel |
 | 4 | Mikrofon und Ansagen mischen | Hoch für Einspielungen während eines menschlichen Gesprächs. WAV ist die erste zweite Audioquelle. | Audio-Routing und Mixer · mittel |
 | 4 | Mithören, Aufnahme und Transkription | Hoch. Unabhängige Verbraucher nutzen dieselben Audiokanäle. Zuerst lokale WAV-Ausgabe als Referenz, danach ein Transkriptionsadapter. | Audioabgriff im Kern · Ausgabe als Adapter · mittel |

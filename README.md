@@ -62,7 +62,9 @@ Das optionale Profil verwendet SIP/TLS zum Outbound-Proxy und PCMA mit SDES-SRTP
 cargo run --locked --features headset,classic-sip --bin sip-tapi -- --config config.local.json --sip-tls sip.sipgate.de
 ```
 
-Der TLS-Standardport ist `5061`. Ein anderer Port lässt sich mit `--sip-tls-port` setzen. Das Profil verwendet die lokale IP der TLS-Verbindung für die direkt erreichbaren Medienendpunkte im SDP. Der Sipgate-Pilot hinter NAT steht noch aus. SIP/WSS bleibt die Standardeinstellung. [SIP-Konfiguration bei Sipgate](https://help.sipgate.de/cloud-telefonanlage/erste-schritte/konfigurationsanleitungen/konfiguration-von-endgeraeten)
+Der TLS-Standardport ist `5061`. Ein anderer Port lässt sich mit `--sip-tls-port` setzen. Das Profil verwendet die lokale IP der TLS-Verbindung im SDP und sendet Medien an die ausgehandelten UDP-Endpunkte. SIP/WSS bleibt die Standardeinstellung. [SIP-Konfiguration bei Sipgate](https://help.sipgate.de/cloud-telefonanlage/erste-schritte/konfigurationsanleitungen/konfiguration-von-endgeraeten)
+
+Im Sipgate-Pilot unter Windows hinter NAT funktionierte die ausgehende Cobra-Klickwahl. Beim Rückruf zeigte Cobra die Rufnummer an, übertrug A-law-Audio in beide Richtungen und gab die Leitung nach dem Auflegen wieder frei. Im Echotest `10005` begann die Wiedergabe des Testsatzes direkt nach der Raute.
 
 Das Feature begrenzt `tracing` auf INFO und höher. Die verwendete SIP-Bibliothek kann bei DEBUG und TRACE ganze SIP-Nachrichten einschließlich der SDES-Schlüssel ausgeben.
 
