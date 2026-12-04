@@ -544,6 +544,13 @@ impl OfferedCall {
         wait_dialog_end(&pending.dialog, &mut pending.states, &pending.stop).await;
     }
 
+    pub(crate) fn end_reason(&self) -> String {
+        self.pending
+            .as_ref()
+            .map(|pending| dialog_end_reason(&pending.dialog, &pending.stop))
+            .unwrap_or_else(|| "SIP offer closed".into())
+    }
+
     pub fn reject(self) -> Result<()> {
         self.reject_with(StatusCode::Decline)
     }
@@ -624,9 +631,15 @@ impl Call {
     }
 
     async fn wait_ready(&mut self) -> Result<()> {
+        let started = Instant::now();
         let result = tokio::select! {
             () = wait_dialog_end(&self.dialog, &mut self.states, &self.stop) => {
-                Err(anyhow::anyhow!("the SIP call ended before audio connected"))
+                let reason = dialog_end_reason(&self.dialog, &self.stop);
+                let elapsed = started.elapsed();
+                let media = self.media.connection_diagnostics().await;
+                Err(anyhow::anyhow!(
+                    "the SIP call ended before audio connected after {elapsed:.2?} ({reason}; {media})"
+                ))
             }
             result = self.media.wait_connected() => result,
         };
@@ -684,6 +697,14 @@ async fn wait_dialog_end(
                 }
             }
         }
+    }
+}
+
+fn dialog_end_reason(dialog: &InviteDialog, stop: &CancellationToken) -> String {
+    match dialog.state() {
+        DialogState::Terminated(_, reason) => format!("SIP {reason:?}"),
+        _ if stop.is_cancelled() => "SIP connection closed".into(),
+        _ => "SIP dialog notifications closed".into(),
     }
 }
 

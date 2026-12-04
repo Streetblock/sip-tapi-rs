@@ -10,7 +10,7 @@ use sip_tapi_rs::call_service::{
 use sip_tapi_rs::config::Config;
 use sip_tapi_rs::cti;
 use sip_tapi_rs::headset::Headset;
-use sip_tapi_rs::media::Media;
+use sip_tapi_rs::media::{Media, PcmIo};
 use sip_tapi_rs::sip::SipClient;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -79,30 +79,41 @@ fn console_service(
 
 fn start_headset(media: &mut Media) -> Result<impl Future<Output = Result<()>> + use<>> {
     let codec = media.audio_codec()?;
-    let sample_rate = media.pcm_sample_rate()?;
+    let (
+        PcmIo {
+            sample_rate,
+            input,
+            mut output,
+        },
+        transmit,
+    ) = media.open_pcm()?;
     let mut headset = Headset::open_at(sample_rate)?;
-    let microphone = headset
+    let mut microphone = headset
         .take_microphone()
         .context("missing microphone stream")?;
     let speaker = headset.speaker();
-    let mut remote = media.take_pcm()?;
-    let player = media.player();
     println!("Audio codec {codec:?}, PCM {sample_rate} Hz mono");
 
     Ok(async move {
         let _headset = headset;
-        let mut transmit = std::pin::pin!(player.play_stream(microphone));
+        let mut transmit = std::pin::pin!(transmit);
         loop {
             tokio::select! {
-                result = &mut transmit => {
-                    result?;
-                    bail!("microphone stream ended");
-                }
-                frame = remote.recv() => {
-                    let frame = frame.context("remote audio stream ended")?;
-                    if matches!(speaker.try_send(frame), Err(mpsc::error::TrySendError::Closed(_))) {
-                        bail!("speaker stream ended");
+                result = &mut transmit => return result,
+                frame = microphone.recv() => {
+                    let frame = frame.context("microphone stream ended")?;
+                    if matches!(input.try_send(frame), Err(mpsc::error::TrySendError::Closed(_))) {
+                        bail!("outgoing audio stream ended");
                     }
+                }
+                frame = output.recv() => match frame {
+                    Ok(frame) => {
+                        if matches!(speaker.try_send(frame.to_vec()), Err(mpsc::error::TrySendError::Closed(_))) {
+                            bail!("speaker stream ended");
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
         }
@@ -120,6 +131,11 @@ fn report(notification: Notification) {
             };
             println!("{id} {state:?} {number}");
         }
+        Notification::IncomingOfferEnded {
+            id,
+            elapsed,
+            reason,
+        } => println!("Call {id}: incoming offer ended after {elapsed:.2?} ({reason})"),
         Notification::CallError { id, error } => eprintln!("Call {id}: {error:#}"),
         Notification::ControlError(error) => eprintln!("{error:#}"),
         Notification::DtmfQueued => println!("DTMF queued."),

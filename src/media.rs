@@ -10,7 +10,7 @@ use audio_codec::{
     create_opus_encoder,
 };
 use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use webrtc::api::APIBuilder;
@@ -46,6 +46,8 @@ const MAX_OPUS_PACKET_MS: usize = 120;
 const MAX_FRAME_SAMPLES: usize = WIDEBAND_PCM_RATE as usize / 50;
 const FRAME_DURATION: Duration = Duration::from_millis(20);
 const MIN_FRAME_SPACING: Duration = Duration::from_millis(19);
+const PCM_INPUT_QUEUE: usize = 6;
+const PCM_RECEIVE_QUEUE: usize = 32;
 const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const DTLS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
 const DTMF_8KHZ_PT: u8 = 101;
@@ -119,9 +121,20 @@ pub struct Media {
     stop: CancellationToken,
     player: MediaPlayer,
     pcm: Option<mpsc::Receiver<Vec<i16>>>,
+    pcm_subscribers: broadcast::WeakSender<Arc<[i16]>>,
     peer_state: watch::Receiver<PeerConnectionState>,
     ice_state: watch::Receiver<IceConnectionState>,
     dtls_state: watch::Receiver<DtlsTransportState>,
+}
+
+/// Device-independent mono signed 16-bit PCM for one call.
+pub struct PcmIo {
+    pub sample_rate: u32,
+    /// Samples to send at `sample_rate`. Use short chunks for live sources.
+    /// The bounded queue applies backpressure to producers.
+    pub input: mpsc::Sender<Vec<i16>>,
+    /// Decoded incoming chunks. A slow receiver skips older chunks and is notified of lag.
+    pub output: broadcast::Receiver<Arc<[i16]>>,
 }
 
 #[derive(Clone)]
@@ -286,6 +299,9 @@ impl Media {
         let stop = CancellationToken::new();
         let observers = RtpObservers::default();
         let (sender, pcm) = mpsc::channel(250);
+        let (pcm_broadcast, _) = broadcast::channel(PCM_RECEIVE_QUEUE);
+        let pcm_subscribers = pcm_broadcast.downgrade();
+        let receive_subscribers = pcm_subscribers.clone();
         let receive_stop = stop.clone();
         let receive_observers = observers.clone();
         let receive_audio = track.clone();
@@ -293,12 +309,20 @@ impl Media {
             let stop = receive_stop.clone();
             let observers = receive_observers.clone();
             let pcm = sender.clone();
+            let subscribers = receive_subscribers.clone();
             let audio = receive_audio.clone();
             Box::pin(async move {
                 if track.kind() == RTPCodecType::Audio
                     && let Some(negotiation) = audio.negotiation()
                 {
-                    tokio::spawn(receive_pcm(track, stop, pcm, negotiation, observers));
+                    tokio::spawn(receive_pcm(
+                        track,
+                        stop,
+                        pcm,
+                        subscribers,
+                        negotiation,
+                        observers,
+                    ));
                 }
             })
         }));
@@ -314,6 +338,7 @@ impl Media {
         let close_stop = stop.clone();
         tokio::spawn(async move {
             close_stop.cancelled().await;
+            drop(pcm_broadcast);
             let _ = close_pc.close().await;
         });
 
@@ -335,6 +360,7 @@ impl Media {
             },
             stop,
             pcm: Some(pcm),
+            pcm_subscribers,
             peer_state,
             ice_state,
             dtls_state,
@@ -369,6 +395,46 @@ impl Media {
             .context("the incoming audio receiver was already taken")
     }
 
+    /// Subscribe to decoded mono PCM at the rate returned by `pcm_sample_rate`.
+    /// Slow subscribers receive `Lagged` without blocking the call or other listeners.
+    /// Frame lengths follow the received audio packets and may vary.
+    pub fn subscribe_pcm(&self) -> broadcast::Receiver<Arc<[i16]>> {
+        match self.pcm_subscribers.upgrade() {
+            Some(sender) if !self.stop.is_cancelled() => sender.subscribe(),
+            _ => broadcast::channel(1).1,
+        }
+    }
+
+    /// Open PCM ports on a connected call and return their send driver alongside them.
+    /// Poll the driver for the lifetime of the call. It supplies silence when the input
+    /// is idle, including after the last input sender is dropped. Use the input port
+    /// for all playback while this driver owns the call's sender.
+    pub fn open_pcm(&self) -> Result<(PcmIo, impl Future<Output = Result<()>> + use<>)> {
+        ensure!(!self.stop.is_cancelled(), "the media connection is closed");
+        let player = self.player();
+        let sample_rate = self.pcm_sample_rate()?;
+        let mut clock = player
+            .clock
+            .clone()
+            .try_lock_owned()
+            .context("there is already an audio sender for this call")?;
+        let (input, pcm) = mpsc::channel(PCM_INPUT_QUEUE);
+        let ports = PcmIo {
+            sample_rate,
+            input,
+            output: self.subscribe_pcm(),
+        };
+        let driver = async move {
+            let frames = realtime_frames(pcm, sample_rate as usize / 50);
+            tokio::select! {
+                biased;
+                () = player.stop.cancelled() => Ok(()),
+                result = player.send_frames(&mut clock, frames, |_| {}) => result,
+            }
+        };
+        Ok((ports, driver))
+    }
+
     pub fn state(&self) -> watch::Receiver<PeerConnectionState> {
         self.peer_state.clone()
     }
@@ -386,19 +452,26 @@ impl Media {
     }
 
     pub async fn offer(&self) -> Result<String> {
-        self.local_sdp(self.pc.create_offer(None).await?).await
+        self.local_sdp(self.pc.create_offer(None).await?, false)
+            .await
     }
 
     pub async fn answer(&self, offer: &str) -> Result<String> {
-        self.set_remote(RTCSdpType::Offer, offer).await?;
-        self.local_sdp(self.pc.create_answer(None).await?).await
+        let synthetic_bundle = self.set_remote(RTCSdpType::Offer, offer).await?;
+        self.local_sdp(self.pc.create_answer(None).await?, synthetic_bundle)
+            .await
     }
 
     pub async fn apply_answer(&self, answer: &str) -> Result<()> {
-        self.set_remote(RTCSdpType::Answer, answer).await
+        self.set_remote(RTCSdpType::Answer, answer).await?;
+        Ok(())
     }
 
-    async fn local_sdp(&self, description: RTCSessionDescription) -> Result<String> {
+    async fn local_sdp(
+        &self,
+        description: RTCSessionDescription,
+        synthetic_bundle: bool,
+    ) -> Result<String> {
         let mut gathering = self.pc.gathering_complete_promise().await;
         self.pc.set_local_description(description).await?;
         timeout(Duration::from_secs(12), gathering.recv())
@@ -410,6 +483,15 @@ impl Media {
             .await
             .context("local SDP missing")?;
         let mut sdp = local.unmarshal()?;
+        if local.sdp_type == RTCSdpType::Answer {
+            ensure!(
+                sdp.media_descriptions.iter().any(active_audio),
+                "the generated SDP answer rejected audio"
+            );
+        }
+        if synthetic_bundle {
+            sdp.attributes.retain(|attribute| !is_bundle(attribute));
+        }
         for audio in sdp.media_descriptions.iter_mut().filter(|section| {
             section.media_name.media == "audio"
                 && section.media_name.formats.iter().any(|pt| {
@@ -426,7 +508,7 @@ impl Media {
         Ok(sdp.marshal())
     }
 
-    async fn set_remote(&self, kind: RTCSdpType, sdp: &str) -> Result<()> {
+    async fn set_remote(&self, kind: RTCSdpType, sdp: &str) -> Result<bool> {
         let parse = match kind {
             RTCSdpType::Offer => RTCSessionDescription::offer,
             RTCSdpType::Answer => RTCSessionDescription::answer,
@@ -454,24 +536,16 @@ impl Media {
                 offer
                     .media_descriptions
                     .iter()
-                    .find(|section| {
-                        section.media_name.media == "audio" && section.media_name.port.value != 0
-                    })
+                    .find(|section| active_audio(section))
                     .context("local SIP offer has no audio stream")
             })
             .transpose()?;
-        let unbundled_audio = parsed.media_descriptions.len() == 1
-            && !parsed.attributes.iter().any(|attr| {
-                attr.key == "group"
-                    && attr
-                        .value
-                        .as_deref()
-                        .and_then(|value| value.split_ascii_whitespace().next())
-                        .is_some_and(|group| group.eq_ignore_ascii_case("BUNDLE"))
-            });
-        let mut audio_sections = parsed.media_descriptions.iter_mut().filter(|section| {
-            section.media_name.media == "audio" && section.media_name.port.value != 0
-        });
+        let unbundled_audio =
+            parsed.media_descriptions.len() == 1 && !parsed.attributes.iter().any(is_bundle);
+        let mut audio_sections = parsed
+            .media_descriptions
+            .iter_mut()
+            .filter(|section| active_audio(section));
         let audio = audio_sections.next().context("remote SDP rejected audio")?;
         ensure!(
             audio_sections.next().is_none(),
@@ -561,6 +635,24 @@ impl Media {
             });
         }
 
+        // webrtc-rs rejects an answer m-line whose MID isn't in the offer's
+        // BUNDLE group. For one unbundled stream, give it an internal group
+        // and omit that group from the SDP sent back to the SIP peer.
+        let synthetic_bundle = kind == RTCSdpType::Offer && unbundled_audio;
+        if synthetic_bundle {
+            let mid = audio
+                .attributes
+                .iter()
+                .find(|attr| attr.key == "mid")
+                .and_then(|attr| attr.value.as_deref())
+                .filter(|mid| !mid.is_empty())
+                .context("unbundled audio offer has no usable MID")?;
+            parsed.attributes.push(Attribute::new(
+                "group".into(),
+                Some(format!("BUNDLE {mid}")),
+            ));
+        }
+
         let description = parse(parsed.marshal())?;
         self.player.track.set_negotiation(Some(negotiation));
         if let Err(error) = self.pc.set_remote_description(description).await {
@@ -573,7 +665,10 @@ impl Media {
         if assigned_direction {
             eprintln!("WebRTC ergänzt die Audio-Richtung aus dem SIP-SDP.");
         }
-        Ok(())
+        if synthetic_bundle {
+            eprintln!("WebRTC verarbeitet das ungebündelte SIP-Audioangebot intern als BUNDLE.");
+        }
+        Ok(synthetic_bundle)
     }
 
     fn negotiate_audio(
@@ -726,6 +821,19 @@ impl Media {
     }
 }
 
+fn active_audio(section: &MediaDescription) -> bool {
+    section.media_name.media == "audio" && section.media_name.port.value != 0
+}
+
+fn is_bundle(attribute: &Attribute) -> bool {
+    attribute.key == "group"
+        && attribute
+            .value
+            .as_deref()
+            .and_then(|value| value.split_ascii_whitespace().next())
+            .is_some_and(|group| group.eq_ignore_ascii_case("BUNDLE"))
+}
+
 fn sdp_direction(attr: &Attribute) -> Option<&'static str> {
     match attr.key.as_str() {
         "sendrecv" => Some("sendrecv"),
@@ -745,9 +853,9 @@ fn ice_sdp_summary(description: Option<RTCSessionDescription>) -> String {
         .iter()
         .filter(|section| section.media_name.port.value != 0);
     let active_sections = active.clone().count();
-    let audio = active
-        .clone()
-        .find(|section| section.media_name.media == "audio");
+    let media_sections = parsed.media_descriptions.len();
+    let bundled = parsed.attributes.iter().any(is_bundle);
+    let audio = active.clone().find(|section| active_audio(section));
     let audio_attributes = audio.into_iter().flat_map(|section| &section.attributes);
     let attributes = audio_attributes.clone().chain(&parsed.attributes);
     let candidate_count = attributes
@@ -838,7 +946,8 @@ fn ice_sdp_summary(description: Option<RTCSessionDescription>) -> String {
     let rtcp_mux = audio_attributes.clone().any(|attr| attr.key == "rtcp-mux");
     format!(
         "candidates={candidate_count}, credentials={ice_credentials}, lite={ice_lite}, setup={setup}, \
-         sections={active_sections}, mid={mid}, direction={direction}({direction_scope}), ssrcs={ssrcs}, \
+         sections={active_sections}/{media_sections}, bundle={bundled}, mid={mid}, \
+         direction={direction}({direction_scope}), ssrcs={ssrcs}, \
          payloads={payloads:?}, rtpmap0={pcmu}, rtpmap8={pcma}, rtcp-mux={rtcp_mux}"
     )
 }
@@ -1068,6 +1177,30 @@ impl AudioBinding {
     }
 }
 
+fn realtime_frames(
+    mut pcm: mpsc::Receiver<Vec<i16>>,
+    frame_samples: usize,
+) -> impl Stream<Item = [i16; MAX_FRAME_SAMPLES]> {
+    let mut pending = Vec::new().into_iter();
+    stream::iter(std::iter::from_fn(move || {
+        let mut frame = [0; MAX_FRAME_SAMPLES];
+        let mut filled = 0;
+        // Bound the work per tick even if a producer fills the queue with empty chunks.
+        for _ in 0..=PCM_INPUT_QUEUE {
+            for sample in pending.by_ref().take(frame_samples - filled) {
+                frame[filled] = sample;
+                filled += 1;
+            }
+            if filled == frame_samples {
+                break;
+            }
+            let Ok(chunk) = pcm.try_recv() else { break };
+            pending = chunk.into_iter();
+        }
+        Some(frame)
+    }))
+}
+
 impl MediaPlayer {
     fn audio_codec(&self) -> Result<AudioCodec> {
         self.track
@@ -1158,13 +1291,30 @@ impl MediaPlayer {
         S: Stream,
         S::Item: AsRef<[i16]>,
     {
+        let mut clock = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => bail!("the media connection is closed"),
+            clock = self.clock.lock() => clock,
+        };
+        self.send_frames(&mut clock, frames, on_first_audio).await
+    }
+
+    async fn send_frames<S>(
+        &self,
+        clock: &mut RtpClock,
+        frames: S,
+        on_first_audio: impl FnOnce(usize),
+    ) -> Result<()>
+    where
+        S: Stream,
+        S::Item: AsRef<[i16]>,
+    {
         let binding = self.track.binding()?;
         let codec = binding.voice.codec;
         let ssrc = binding.context.ssrc();
         let frame_samples = codec.pcm_rate() as usize / 50;
         let rtp_ticks = codec.rtp_rate() / 50;
         let silence = [0; MAX_FRAME_SAMPLES];
-        let mut clock = self.clock.lock().await;
         pin_mut!(frames);
         let mut first = if self.lead_in_frames == 0 {
             let Some(first) = self.next_frame(&mut frames).await? else {
@@ -1277,8 +1427,8 @@ impl MediaPlayer {
             let samples = &samples[..samples.len().min(frame_samples)];
             frame[..samples.len()].copy_from_slice(samples);
             send_at = send(&frame[..frame_samples], send_at).await?;
-            chunk = self.next_frame(&mut frames).await?;
             self.wait_tick(send_at).await?;
+            chunk = self.next_frame(&mut frames).await?;
         }
         Ok(())
     }
@@ -1415,6 +1565,7 @@ async fn receive_pcm(
     track: Arc<TrackRemote>,
     stop: CancellationToken,
     pcm: mpsc::Sender<Vec<i16>>,
+    subscribers: broadcast::WeakSender<Arc<[i16]>>,
     negotiation: AudioNegotiation,
     observers: RtpObservers,
 ) {
@@ -1459,10 +1610,12 @@ async fn receive_pcm(
             && let Some(decoded) = decoder.decode(&packet.payload, pcm_rate)
             && !decoded.is_empty()
         {
-            match pcm.try_send(decoded) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => return,
+            if let Some(subscribers) = subscribers.upgrade()
+                && subscribers.receiver_count() != 0
+            {
+                let _ = subscribers.send(Arc::from(decoded.as_slice()));
             }
+            let _ = pcm.try_send(decoded);
         }
     }
 }

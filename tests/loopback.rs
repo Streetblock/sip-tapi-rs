@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::http::header::{ORIGIN, SEC_WEBSOCKET_PROTOCO
 use tokio_util::sync::CancellationToken;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -153,16 +154,17 @@ async fn call_service_routes_addressed_and_local_commands_without_headset() -> R
         let (addressed, addressed_rx) = mpsc::channel(4);
         let (local, local_rx) = mpsc::channel(4);
         let (events, mut observed) = broadcast::channel(8);
+        let (pcm_ready, mut pcm_ports) = mpsc::unbounded_channel();
         let service = CallService::new(addressed_rx, local_rx, events, CancellationToken::new());
         let run = service.run(
             alice,
             &config,
             |media| {
-                let player = media.player();
-                Ok(async move {
-                    player.play(&[3_000; 160 * 3]).await?;
-                    std::future::pending::<Result<()>>().await
-                })
+                let (ports, driver) = media.open_pcm()?;
+                pcm_ready
+                    .send(ports)
+                    .context("test no longer accepts audio ports")?;
+                Ok(driver)
             },
             |_| {},
         );
@@ -174,9 +176,10 @@ async fn call_service_routes_addressed_and_local_commands_without_headset() -> R
                     number: "200".into(),
                 })
                 .await?;
-            let mut call = bob
-                .answer_next(Media::new(&[], AudioCodec::Pcmu).await?)
-                .await?;
+            let bob_media = Media::new(&[], AudioCodec::Pcmu).await?;
+            let (rtp_sender, mut rtp_packets) = mpsc::unbounded_channel();
+            bob_media.observe_rtp(Arc::new(IncomingRtp(rtp_sender)));
+            let mut call = bob.answer_next(bob_media).await?;
             for state in [State::Dialing, State::Ringback, State::Connected] {
                 assert_eq!(
                     observed.recv().await?,
@@ -187,11 +190,57 @@ async fn call_service_routes_addressed_and_local_commands_without_headset() -> R
                     }
                 );
             }
-            let mut pcm = call.media.take_pcm()?;
-            check_samples(
-                pcm.recv().await.context("missing synthetic call audio")?,
-                3_000,
-            );
+            let mut alice_pcm = pcm_ports.recv().await.context("missing Alice PCM ports")?;
+            let mut bob_tap = call.media.subscribe_pcm();
+            let (mut bob_pcm, bob_driver) = call.media.open_pcm()?;
+            assert!(call.media.open_pcm().is_err(), "opened a second PCM sender");
+            let exchange = async {
+                assert_eq!(alice_pcm.sample_rate, 8_000);
+                assert_eq!(bob_pcm.sample_rate, 8_000);
+                check_samples(alice_pcm.output.recv().await?, 0);
+                check_samples(bob_pcm.output.recv().await?, 0);
+
+                alice_pcm.input.send(vec![3_000; 160]).await?;
+                bob_pcm.input.send(vec![-5_000; 160]).await?;
+                tokio::try_join!(
+                    check_pcm_signal(&mut alice_pcm.output, -5_000),
+                    check_pcm_signal(&mut bob_pcm.output, 3_000),
+                )?;
+                check_pcm_signal(&mut bob_tap, 3_000).await?;
+
+                // Let the idle subscriber fall behind without blocking the main receiver.
+                for _ in 0..40 {
+                    check_samples(bob_pcm.output.recv().await?, 0);
+                }
+                assert!(matches!(
+                    bob_tap.try_recv(),
+                    Err(broadcast::error::TryRecvError::Lagged(_))
+                ));
+
+                // Continue sending timed silence and DTMF after the source disconnects.
+                drop(alice_pcm.input);
+                local.send(LocalCommand::Dtmf("#".into())).await?;
+                loop {
+                    let packet = rtp_packets.recv().await.context("missing idle RTP")?;
+                    if packet.header.payload_type == 101 {
+                        assert_eq!(packet.payload.len(), 4);
+                        assert_eq!(packet.payload[0], 11, "expected the # event");
+                        break;
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = exchange => result,
+                    result = bob_driver => {
+                        result?;
+                        anyhow::bail!("Bob's PCM driver ended during the call")
+                    }
+                }
+            })
+            .await
+            .context("headless PCM exchange timed out")??;
 
             addressed
                 .send(Command::Dial {
@@ -213,6 +262,14 @@ async fn call_service_routes_addressed_and_local_commands_without_headset() -> R
                 .await
                 .context("local hangup did not reach Bob")?;
             assert!(call.has_ended());
+            timeout(Duration::from_secs(5), async {
+                while !matches!(
+                    bob_tap.recv().await,
+                    Err(broadcast::error::RecvError::Closed)
+                ) {}
+            })
+            .await
+            .context("PCM subscription stayed open after hangup")?;
             assert_eq!(
                 observed.recv().await?,
                 Event {
@@ -622,6 +679,62 @@ async fn unbundled_sip_answer_connects_two_way_pcma() -> Result<()> {
 }
 
 #[tokio::test]
+async fn unbundled_sip_offer_keeps_mid_and_carries_opus() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        const OPUS_PAYLOAD: u8 = 110;
+        let mut settings = SettingEngine::default();
+        settings.set_mid_generator(|_| "1".into());
+        let (peer, mut packets) = opus_offerer(OPUS_PAYLOAD, 117, 48_000, settings).await?;
+        let mut offer = gather_peer_offer(&peer).await?.unmarshal()?;
+        offer
+            .attributes
+            .retain(|attribute| attribute.key != "group");
+        assert_eq!(offer.media_descriptions.len(), 1);
+        assert_eq!(
+            offer.media_descriptions[0].attribute("mid"),
+            Some(Some("1"))
+        );
+
+        let media = Media::new(&[], AudioCodec::Opus).await?;
+        let answer = RTCSessionDescription::answer(media.answer(&offer.marshal()).await?)?;
+        let description = answer.unmarshal()?;
+        assert!(
+            !description
+                .attributes
+                .iter()
+                .any(|attribute| attribute.key == "group")
+        );
+        let [audio] = description.media_descriptions.as_slice() else {
+            anyhow::bail!("expected a single audio section in the answer");
+        };
+        assert_eq!(audio.media_name.media, "audio");
+        assert_ne!(audio.media_name.port.value, 0, "the answer rejected audio");
+        assert_eq!(audio.attribute("mid"), Some(Some("1")));
+        assert!(
+            audio
+                .media_name
+                .formats
+                .iter()
+                .any(|format| format == "110")
+        );
+
+        peer.set_remote_description(answer).await?;
+        media.wait_connected().await?;
+        let voice = wideband_test_tone(300.0);
+        let player = media.player();
+        let (sent, received) = tokio::join!(player.play(&voice), packets.recv());
+        sent?;
+        let received = received.context("no Opus RTP received for the unbundled offer")?;
+        assert_eq!(received.header.payload_type, OPUS_PAYLOAD);
+        assert!(!received.payload.is_empty());
+        peer.close().await?;
+        Ok(())
+    })
+    .await
+    .context("unbundled SIP offer loopback timed out")?
+}
+
+#[tokio::test]
 async fn dtls_rejects_wrong_remote_fingerprint_in_both_roles() -> Result<()> {
     for corrupt_offer in [true, false] {
         timeout(TEST_DEADLINE, async {
@@ -847,7 +960,13 @@ async fn opus_dtmf_uses_the_peer_payload_and_48khz_timing() -> Result<()> {
     timeout(TEST_DEADLINE, async {
         const OPUS_PAYLOAD: u8 = 110;
         const EVENT_PAYLOAD: u8 = 117;
-        let (peer, mut packets) = opus_offerer(OPUS_PAYLOAD, EVENT_PAYLOAD, 48_000).await?;
+        let (peer, mut packets) = opus_offerer(
+            OPUS_PAYLOAD,
+            EVENT_PAYLOAD,
+            48_000,
+            SettingEngine::default(),
+        )
+        .await?;
         let media = answer_opus_peer(&peer).await?;
         let player = media.player();
         let voice = vec![2_000; 320 * 30];
@@ -932,7 +1051,7 @@ async fn check_dtmf_timing(
 #[tokio::test]
 async fn opus_rejects_dtmf_if_only_8khz_events_were_offered() -> Result<()> {
     timeout(TEST_DEADLINE, async {
-        let (peer, _packets) = opus_offerer(110, 117, 8_000).await?;
+        let (peer, _packets) = opus_offerer(110, 117, 8_000, SettingEngine::default()).await?;
         let media = answer_opus_peer(&peer).await?;
         assert!(media.player().queue_dtmf("#").is_err());
         peer.close().await?;
@@ -1020,6 +1139,7 @@ async fn opus_offerer(
     opus_payload: u8,
     event_payload: u8,
     event_rate: u32,
+    settings: SettingEngine,
 ) -> Result<(RTCPeerConnection, mpsc::UnboundedReceiver<RtpPacket>)> {
     let mut engine = MediaEngine::default();
     for (name, payload_type, clock_rate, channels, fmtp) in [
@@ -1050,6 +1170,7 @@ async fn opus_offerer(
 
     let peer = APIBuilder::new()
         .with_media_engine(engine)
+        .with_setting_engine(settings)
         .build()
         .new_peer_connection(RTCConfiguration::default())
         .await?;
@@ -1077,21 +1198,24 @@ async fn opus_offerer(
     Ok((peer, packets))
 }
 
+async fn gather_peer_offer(offerer: &RTCPeerConnection) -> Result<RTCSessionDescription> {
+    let offer = offerer.create_offer(None).await?;
+    let mut gathered = offerer.gathering_complete_promise().await;
+    offerer.set_local_description(offer).await?;
+    gathered.recv().await;
+    offerer
+        .local_description()
+        .await
+        .context("missing peer offer")
+}
+
 async fn answer_opus_peer(offerer: &RTCPeerConnection) -> Result<Media> {
     let (state_tx, mut state) = watch::channel(offerer.connection_state());
     offerer.on_peer_connection_state_change(Box::new(move |state| {
         state_tx.send_replace(state);
         Box::pin(async {})
     }));
-    let offer = offerer.create_offer(None).await?;
-    let mut gathered = offerer.gathering_complete_promise().await;
-    offerer.set_local_description(offer).await?;
-    gathered.recv().await;
-    let offer = offerer
-        .local_description()
-        .await
-        .context("missing peer offer")?;
-
+    let offer = gather_peer_offer(offerer).await?;
     let media = Media::with_codecs(&[], &[AudioCodec::Opus]).await?;
     let answer = media.answer(&offer.sdp).await?;
     offerer
@@ -1115,7 +1239,21 @@ async fn check_rtp_lead_in(audio: &mut mpsc::Receiver<Vec<i16>>, frames: usize) 
     Ok(())
 }
 
-fn check_samples(samples: Vec<i16>, expected: i16) {
+async fn check_pcm_signal(
+    audio: &mut broadcast::Receiver<Arc<[i16]>>,
+    expected: i16,
+) -> Result<()> {
+    loop {
+        let frame = audio.recv().await?;
+        if frame.iter().any(|&sample| sample != 0) {
+            check_samples(frame, expected);
+            return Ok(());
+        }
+    }
+}
+
+fn check_samples(samples: impl AsRef<[i16]>, expected: i16) {
+    let samples = samples.as_ref();
     assert_eq!(samples.len(), 160);
     assert!(
         samples

@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use rsipstack::sip::Uri;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
@@ -52,7 +53,15 @@ pub enum LocalCommand {
 pub enum Notification {
     GuestReady,
     State(Event),
-    CallError { id: u32, error: anyhow::Error },
+    IncomingOfferEnded {
+        id: u32,
+        elapsed: Duration,
+        reason: String,
+    },
+    CallError {
+        id: u32,
+        error: anyhow::Error,
+    },
     ControlError(anyhow::Error),
     DtmfQueued,
 }
@@ -241,12 +250,25 @@ async fn handle_offer<F: Future<Output = Result<()>>>(
     call: &CallEvents<'_>,
     start_audio: &mut impl FnMut(&mut Media) -> Result<F>,
 ) -> Result<()> {
+    let started = Instant::now();
     let action = tokio::select! {
-        () = offer.ended() => return Ok(()),
-        () = tokio::time::sleep(Duration::from_secs(45)) => return offer.reject(),
+        () = offer.ended() => {
+            call.offer_ended(started.elapsed(), offer.end_reason());
+            return Ok(());
+        }
+        () = tokio::time::sleep(Duration::from_secs(45)) => {
+            call.offer_ended(started.elapsed(), "local ring timeout".into());
+            return offer.reject();
+        }
         action = controls.for_call(call, None) => action,
     };
     if !matches!(action, Action::Answer) {
+        let reason = if controls.stop.is_cancelled() {
+            "local client shutdown"
+        } else {
+            "local hangup requested"
+        };
+        call.offer_ended(started.elapsed(), reason.into());
         return offer.reject();
     }
     let setup = async move {
@@ -388,6 +410,14 @@ impl Controls {
 }
 
 impl CallEvents<'_> {
+    fn offer_ended(&self, elapsed: Duration, reason: String) {
+        (self.notify)(Notification::IncomingOfferEnded {
+            id: self.id,
+            elapsed,
+            reason,
+        });
+    }
+
     fn publish(&self, state: State) {
         let event = Event {
             id: self.id,
