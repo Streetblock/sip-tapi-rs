@@ -18,14 +18,16 @@ try {
     $identity.Dispose()
 }
 
-$appFiles = 'sip-tapi.exe', 'tapi-probe.exe'
+$launcherName = 'StreetblockSip.exe'
+$appFiles = 'sip-tapi.exe', 'tapi-probe.exe', $launcherName
 $tspName = 'StreetblockSipTapi.tsp'
 $sourceTsp = Join-Path $PSScriptRoot $tspName
 $systemTsp = Join-Path ([Environment]::SystemDirectory) $tspName
 $probe = Join-Path $PSScriptRoot 'tapi-probe.exe'
 $linePattern = '(?m)^Streetblock SIP, TAPI device \d+\s*$'
 
-foreach ($name in ($appFiles + $tspName)) {
+$requiredFiles = if ($MachineOnly) { @('tapi-probe.exe', $tspName) } else { $appFiles + $tspName }
+foreach ($name in $requiredFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) {
         throw "In diesem Installationspaket fehlt $name."
     }
@@ -76,6 +78,7 @@ function Save-SipCredential([string] $Client, [string] $Config, [Security.Secure
         $start.FileName = $Client
         $start.Arguments = ('--config "{0}" --store-credential' -f $Config)
         $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
         $start.RedirectStandardInput = $true
         $start.EnvironmentVariables.Remove('SIP_PASSWORD')
 
@@ -111,14 +114,33 @@ function Save-SipCredential([string] $Client, [string] $Config, [Security.Secure
         if ($null -ne $bytes) { [Array]::Clear($bytes, 0, $bytes.Length) }
         if ($null -ne $chars) { [Array]::Clear($chars, 0, $chars.Length) }
         if ($bstr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-        $Password.Dispose()
         if ($null -ne $process) { $process.Dispose() }
     }
 }
 
-if ((Test-Path -LiteralPath $systemTsp) -and
-    (Get-FileHash -LiteralPath $systemTsp).Hash -ne (Get-FileHash -LiteralPath $sourceTsp).Hash) {
-    throw "In $systemTsp liegt eine andere Provider-Version. Vor dem Austausch die vorhandene Installation pruefen."
+function Read-WssAccount([string] $Endpoint) {
+    $uri = $null
+    if (-not [Uri]::TryCreate($Endpoint, [UriKind]::Absolute, [ref] $uri) -or
+        $uri.Scheme -ne 'wss' -or -not $uri.Host -or $uri.UserInfo -or $uri.Fragment) {
+        throw 'Bitte eine gueltige wss://-URL ohne Anmeldedaten oder Fragment eingeben.'
+    }
+    $address = (Read-Host 'SIP-Adresse (zum Beispiel sip:telefon@firma.de)').Trim()
+    if ($address -notmatch '\Asips?:[^@\s:<>]+@[^@\s<>]+\z') {
+        throw 'Die SIP-Adresse braucht einen Benutzernamen und eine Domaene.'
+    }
+    $account = @{ wss_url = $Endpoint; address = $address; system_tls = $true }
+    $auth = (Read-Host 'Benutzername fuer die Anmeldung (Enter nutzt den Namen aus der SIP-Adresse)').Trim()
+    if ($auth) {
+        $account.auth_user = $auth
+    }
+    $registrar = (Read-Host 'SIP-Registrar (zum Beispiel sip:firma.de, Enter nutzt die Domaene der SIP-Adresse)').Trim()
+    if ($registrar) {
+        if ($registrar -notmatch '\Asips?:[^@\s<>]+\z') {
+            throw 'Der SIP-Registrar muss eine SIP-Adresse ohne Benutzernamen sein.'
+        }
+        $account.registrar = $registrar
+    }
+    return @{ sip = $account; audio_codecs = @('OPUS', 'PCMU', 'PCMA') }
 }
 
 if ($MachineOnly) {
@@ -141,7 +163,11 @@ if ($MachineOnly) {
                 $providers.Dispose()
             }
         }
-        if (-not (Test-Path -LiteralPath $systemTsp)) {
+        if (Test-Path -LiteralPath $systemTsp) {
+            if ((Get-FileHash -LiteralPath $systemTsp).Hash -ne (Get-FileHash -LiteralPath $sourceTsp).Hash) {
+                throw "In $systemTsp liegt eine andere Provider-Version. Vor der Registrierung die vorhandene Installation pruefen."
+            }
+        } else {
             [IO.File]::Copy($sourceTsp, $systemTsp, $false)
         }
         $result = Invoke-PilotProbe 'install'
@@ -179,83 +205,124 @@ if (-not (Test-PilotLine)) {
 }
 
 $installDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Streetblock\SipTapi'
-New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-foreach ($name in $appFiles) {
-    $source = Join-Path $PSScriptRoot $name
-    $destination = Join-Path $installDir $name
-    if (-not (Test-Path -LiteralPath $destination) -or
-        (Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
-        Copy-Item -LiteralPath $source -Destination $destination -Force
-    }
-}
-
 $client = Join-Path $installDir 'sip-tapi.exe'
+$launcher = Join-Path $installDir $launcherName
 $configPath = Join-Path $installDir 'config.local.json'
 $hasProfile = Test-Path -LiteralPath $configPath -PathType Leaf
+$profileChanged = -not $hasProfile
 if ($hasProfile) {
-    $prompt = 'SIP-ID des VoIP-Testgeraets (Enter behaelt das vorhandene Profil)'
+    $prompt = 'Sipgate-SIP-ID oder WSS-URL (Enter behaelt das vorhandene Profil)'
     $profileJson = [IO.File]::ReadAllText($configPath)
     $profile = ConvertFrom-Json -InputObject $profileJson
 } else {
-    $prompt = 'SIP-ID des Sipgate-VoIP-Testgeraets'
-    $profile = @{
-        sip = @{
-            wss_url = 'wss://sip.sipgate.de'
-            system_tls = $true
+    $prompt = 'Sipgate-SIP-ID oder WSS-URL des eigenen SIP-Servers'
+}
+$account = (Read-Host $prompt).Trim()
+if ($account -match '\Awss:') {
+    $profile = Read-WssAccount $account
+    $profileChanged = $true
+} elseif ($account -or -not $hasProfile) {
+    if ($account -notmatch '\A[A-Za-z0-9._-]{3,48}\z') {
+        throw 'Bitte eine Sipgate-SIP-ID oder eine wss://-URL eingeben.'
+    }
+    $address = 'sip:{0}@sipgate.de' -f $account
+    $route = $null
+    $isSipgate = ($hasProfile -and [Uri]::TryCreate($profile.sip.wss_url, [UriKind]::Absolute, [ref] $route) -and
+        $route.Scheme -eq 'wss' -and $route.Host -in @('sip.sipgate.de', 'sipgate.de') -and
+        $profile.sip.address -match '\Asip:[^@]+@sipgate\.de\z')
+    if (-not $isSipgate) {
+        $profile = @{
+            sip = @{ wss_url = 'wss://sip.sipgate.de'; address = $address; auth_user = $account; system_tls = $true }
+            audio_codecs = @('OPUS', 'PCMU', 'PCMA')
         }
-        audio_codecs = @('OPUS', 'PCMU', 'PCMA')
+        $profileChanged = $true
+    } elseif ($profile.sip.auth_user -cne $account -and $profile.sip.address -cne $address) {
+        $profile.sip.address = $address
+        $profile.sip | Add-Member -NotePropertyName auth_user -NotePropertyValue $account -Force
+        $profileChanged = $true
     }
 }
-$sipId = (Read-Host $prompt).Trim()
-if (($sipId -or -not $hasProfile) -and $sipId -notmatch '\A[A-Za-z0-9._-]{3,48}\z') {
-    throw 'Bitte die SIP-ID des Testgeraets aus dem Sipgate-Konto eingeben.'
-}
-if (-not $hasProfile) {
-    $profile.sip.address = 'sip:{0}@sipgate.de' -f $sipId
-    $profile.sip.auth_user = $sipId
-    $profileJson = $profile | ConvertTo-Json -Depth 16
-} elseif ($sipId -and $profile.sip.auth_user -cne $sipId -and
-    $profile.sip.address -cne ('sip:{0}@sipgate.de' -f $sipId)) {
-    $route = [Uri] $profile.sip.wss_url
-    if ($route.Scheme -ne 'wss' -or $route.Host -notin @('sip.sipgate.de', 'sipgate.de') -or
-        $profile.sip.address -notmatch '\Asip:[^@]+@sipgate\.de\z') {
-        throw 'Bei einem eigenen SIP-Endpunkt Enter waehlen, um das bestehende Profil zu behalten.'
-    }
-    $profile.sip.address = 'sip:{0}@sipgate.de' -f $sipId
-    $profile.sip | Add-Member -NotePropertyName auth_user -NotePropertyValue $sipId -Force
+if ($profileChanged) {
     $profileJson = $profile | ConvertTo-Json -Depth 16
 }
 
-$candidate = Join-Path $installDir ('config.{0}.json' -f [Guid]::NewGuid().ToString('N'))
+$passwordPrompt = if ($profileChanged) {
+    'SIP-Passwort des VoIP-Geraets'
+} else {
+    'SIP-Passwort (Enter behaelt den gespeicherten Eintrag)'
+}
+$password = Read-Host $passwordPrompt -AsSecureString
 try {
-    [IO.File]::WriteAllText($candidate, $profileJson, [Text.UTF8Encoding]::new($false))
-    Save-SipCredential $client $candidate (Read-Host 'SIP-Passwort des Testgeraets' -AsSecureString)
-    if (Test-Path -LiteralPath $configPath) {
-        [IO.File]::Replace($candidate, $configPath, [NullString]::Value)
-    } else {
-        [IO.File]::Move($candidate, $configPath)
+    if ($profileChanged -and $password.Length -eq 0) {
+        throw 'Fuer das neue SIP-Profil wird ein SIP-Passwort benoetigt.'
+    }
+
+    if (Test-Path -LiteralPath $launcher -PathType Leaf) {
+        $newLauncher = Join-Path $PSScriptRoot $launcherName
+        $stopping = Start-Process -FilePath $newLauncher -ArgumentList '--stop' -PassThru -Wait
+        try {
+            if ($stopping.ExitCode -ne 0) {
+                throw 'Streetblock SIP konnte nicht beendet werden. Beende laufende Gespraeche und versuche es erneut.'
+            }
+        } finally {
+            $stopping.Dispose()
+        }
+    }
+    $sessionId = (Get-Process -Id $PID).SessionId
+    $legacy = Get-Process -Name 'sip-tapi' -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $sessionId -and $_.Path -eq $client }
+    if ($legacy) {
+        throw 'Der installierte SIP-Client laeuft noch in einer Konsole. Dort quit eingeben und Setup erneut starten.'
+    }
+
+    New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    foreach ($name in $appFiles) {
+        $source = Join-Path $PSScriptRoot $name
+        $destination = Join-Path $installDir $name
+        if (-not (Test-Path -LiteralPath $destination) -or
+            (Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+
+    if ($profileChanged) {
+        $candidate = Join-Path $installDir ('config.{0}.json' -f [Guid]::NewGuid().ToString('N'))
+        try {
+            [IO.File]::WriteAllText($candidate, $profileJson, [Text.UTF8Encoding]::new($false))
+            Save-SipCredential $client $candidate $password
+            if ($hasProfile) {
+                [IO.File]::Replace($candidate, $configPath, [NullString]::Value)
+            } else {
+                [IO.File]::Move($candidate, $configPath)
+            }
+        } finally {
+            [IO.File]::Delete($candidate)
+        }
+    } elseif ($password.Length -gt 0) {
+        Save-SipCredential $client $configPath $password
     }
 } finally {
-    [IO.File]::Delete($candidate)
+    $password.Dispose()
 }
 
 $shortcutShell = New-Object -ComObject WScript.Shell
-$shortcutFolders = @([Environment]::GetFolderPath('Programs'))
-if ($Autostart) {
-    $shortcutFolders += [Environment]::GetFolderPath('Startup')
-}
-foreach ($folder in $shortcutFolders) {
-    $shortcut = $shortcutShell.CreateShortcut((Join-Path $folder 'Streetblock SIP.lnk'))
-    $shortcut.TargetPath = $client
+function Save-LauncherShortcut([string] $Path, [string] $Arguments = '') {
+    $shortcut = $shortcutShell.CreateShortcut($Path)
+    $shortcut.TargetPath = $launcher
     $shortcut.WorkingDirectory = $installDir
-    $shortcut.Arguments = '--config "{0}"' -f $configPath
-    if ($Autostart -and $folder -eq $shortcutFolders[-1]) {
-        $shortcut.WindowStyle = 7
-    } else {
-        $shortcut.WindowStyle = 1
-    }
+    $shortcut.Arguments = $Arguments
+    $shortcut.WindowStyle = 1
     $shortcut.Save()
 }
 
-Write-Host 'Streetblock SIP ist im Startmenue verfuegbar. Das Programm laeuft im normalen Benutzerkonto.'
-Write-Host "Client und TAPI-Probe liegen in $installDir."
+$programs = [Environment]::GetFolderPath('Programs')
+Save-LauncherShortcut (Join-Path $programs 'Streetblock SIP.lnk')
+Save-LauncherShortcut (Join-Path $programs 'Streetblock SIP beenden.lnk') '--stop'
+$startupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'Streetblock SIP.lnk'
+if ($Autostart -or (Test-Path -LiteralPath $startupLink -PathType Leaf)) {
+    Save-LauncherShortcut $startupLink
+}
+
+Start-Process -FilePath $launcher -WorkingDirectory $installDir
+Write-Host 'Streetblock SIP wurde gestartet und ist im Startmenue verfuegbar.'
+Write-Host "Das Startprotokoll liegt in $(Join-Path $installDir 'sip-tapi.log')."

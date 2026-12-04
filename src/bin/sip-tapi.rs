@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::io::{self, BufRead};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -11,7 +12,7 @@ use sip_tapi_rs::config::Config;
 use sip_tapi_rs::cti;
 use sip_tapi_rs::headset::Headset;
 use sip_tapi_rs::media::{Media, PcmIo};
-use sip_tapi_rs::sip::SipClient;
+use sip_tapi_rs::sip::{SipClient, SipUnavailable};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -40,7 +41,22 @@ struct Cli {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            if cfg!(windows) && error.is::<SipUnavailable>() {
+                // The Windows background launcher restarts the client on this status.
+                ExitCode::from(75)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let path = cli.config.unwrap_or_else(credentials::default_config_path);
     let config = Config::read(&path)?;

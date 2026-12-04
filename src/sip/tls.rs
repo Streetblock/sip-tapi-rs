@@ -17,39 +17,40 @@ use tokio_tungstenite::{Connector, MaybeTlsStream};
 use tokio_util::codec::{Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
 
-use super::{SIP_TIMEOUT, tls_connector};
-use crate::config::SipConfig;
+use super::{SIP_TIMEOUT, SipUnavailable, retryable_io};
 
 pub(super) struct TlsSocket(MaybeTlsStream<TcpStream>);
 
 impl TlsSocket {
-    pub(super) async fn connect(config: &SipConfig, host: &str, port: u16) -> Result<Self> {
-        let connector = tls_connector(config)?;
+    pub(super) async fn connect(connector: Connector, host: &str, port: u16) -> Result<Self> {
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .context("invalid SIP TLS server name")?;
         let socket = timeout(SIP_TIMEOUT, async {
-            let tcp = TcpStream::connect((host, port)).await?;
-            tcp.set_nodelay(true)?;
+            let tcp = TcpStream::connect((host, port))
+                .await
+                .map_err(|error| connection_error(error, "SIP/TLS TCP connection failed"))?;
+            tcp.set_nodelay(true)
+                .context("cannot configure SIP/TLS socket")?;
             let socket = match connector {
-                Connector::Rustls(connector) => {
-                    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
-                        .context("invalid SIP TLS server name")?;
-                    MaybeTlsStream::Rustls(
-                        tokio_rustls::TlsConnector::from(connector)
-                            .connect(name, tcp)
-                            .await?,
-                    )
-                }
+                Connector::Rustls(connector) => MaybeTlsStream::Rustls(
+                    tokio_rustls::TlsConnector::from(connector)
+                        .connect(name, tcp)
+                        .await
+                        .map_err(|error| connection_error(error, "SIP/TLS handshake failed"))?,
+                ),
                 Connector::NativeTls(connector) => MaybeTlsStream::NativeTls(
                     tokio_native_tls::TlsConnector::from(connector)
                         .connect(host, tcp)
-                        .await?,
+                        .await
+                        .context("SIP/TLS handshake failed")?,
                 ),
                 _ => bail!("SIP/TLS requires an encrypted connector"),
             };
             Ok(socket)
         })
         .await
-        .context("SIP/TLS connection timed out")?
-        .context("SIP/TLS connection failed")?;
+        .context("SIP/TLS connection timed out")
+        .context(SipUnavailable)??;
         Ok(Self(socket))
     }
 
@@ -64,7 +65,11 @@ impl TlsSocket {
         incoming: mpsc::UnboundedSender<TransportEvent>,
         mut outgoing: mpsc::Receiver<TransportEvent>,
     ) -> Result<()> {
-        let peer = self.0.get_ref().peer_addr()?;
+        let peer = self
+            .0
+            .get_ref()
+            .peer_addr()
+            .context("SIP/TLS socket unavailable")?;
         let source = SipAddr {
             r#type: Some(Transport::Tls),
             addr: peer.into(),
@@ -74,37 +79,48 @@ impl TlsSocket {
         let period = Duration::from_secs(25);
         let mut keepalive = interval_at(Instant::now() + period, period);
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
+        let result = loop {
             let bytes = tokio::select! {
-                () = stop.cancelled() => break,
+                () = stop.cancelled() => break Ok(()),
                 _ = keepalive.tick() => Bytes::from_static(KEEPALIVE_REQUEST),
                 event = outgoing.recv() => match event {
                     Some(TransportEvent::Incoming(sip, ..)) => Bytes::from(sip.to_bytes()),
                     Some(_) => continue,
-                    None => break,
+                    None => break Err(anyhow::anyhow!("outgoing SIP transaction stream closed")),
                 },
-                packet = reader.next() => match packet.transpose()? {
+                packet = reader.next() => match packet.transpose().map_err(|_| anyhow::anyhow!("SIP/TLS read or framing failed"))? {
                     Some(SipCodecType::Message(sip)) => {
-                        let sip = SipConnection::update_msg_received(sip, peer, Transport::Tls)?;
+                        let sip = SipConnection::update_msg_received(sip, peer, Transport::Tls)
+                            .map_err(|_| anyhow::anyhow!("invalid incoming SIP/TLS message"))?;
                         incoming.send(TransportEvent::Incoming(sip, connection.clone(), source.clone()))
                             .map_err(|_| anyhow::anyhow!("SIP transaction receiver closed"))?;
                         continue;
                     }
                     Some(SipCodecType::KeepaliveRequest) => Bytes::from_static(KEEPALIVE_RESPONSE),
                     Some(SipCodecType::KeepaliveResponse) => continue,
-                    None => break,
+                    None => break Err(anyhow::anyhow!("SIP/TLS peer ended the stream")),
                 },
             };
             tokio::select! {
-                () = stop.cancelled() => break,
+                () = stop.cancelled() => break Ok(()),
                 result = timeout(SIP_TIMEOUT, async {
                     writer.write_all(&bytes).await?;
                     writer.flush().await
-                }) => result.context("SIP/TLS write timed out")??,
+                }) => result.context("SIP/TLS write timed out")?.context("SIP/TLS write failed")?,
             };
-        }
+        };
         let _ = timeout(Duration::from_secs(1), writer.shutdown()).await;
-        Ok(())
+        result
+    }
+}
+
+fn connection_error(error: io::Error, detail: &'static str) -> anyhow::Error {
+    let retry = retryable_io(&error);
+    let error = anyhow::Error::new(error).context(detail);
+    if retry {
+        error.context(SipUnavailable)
+    } else {
+        error
     }
 }
 
