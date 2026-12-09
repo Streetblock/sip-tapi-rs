@@ -54,6 +54,8 @@ rcgen = "0.14"
 tempfile = "3"
 
 [patch.crates-io]
+# Use the G.722 fix until a release includes restsend/audio-codec#10.
+audio-codec = { git = "https://github.com/Streetblock/audio-codec.git", rev = "d486be585091569ae96dbe9e36ce4f4e5ac4fe14" }
 dtls = { path = "vendor/dtls" }
 
 [lints.rust]
