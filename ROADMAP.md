@@ -40,7 +40,7 @@ Der erste Code-Schritt verschiebt den Gesprächsablauf aus dem CLI in einen Dien
 
 **Abnahme.** CLI und TAPI verwenden dieselben Übergänge. Tests decken gleichzeitiges Auflegen und Verbindungsaufbau, Besetzt, Abbruch, Auflegen durch die Gegenstelle und WSS-Verlust ab. Nach einem Verbindungsverlust registriert sich der Client mit begrenztem Backoff erneut und kann einen neuen Anruf führen. Der beendete Anruf hat genau einen Abschlusszustand.
 
-Im parallelen Windows-Pilot prüft `tapi-probe dial 10005` den Weg von TAPI bis zum echten Echo-Anruf. Danach wird `Streetblock SIP` in Cobra mit einem Testkontakt als aus- und eingehende Leitung geprüft. Die Abnahme umfasst Klickwahl, Rufnummernzuordnung mit `+49` und `0` und Auflegen von beiden Seiten. TAPI-Aktivitäten lassen sich dabei über den Probe und die Gesprächsereignisse des Rust-Clients vergleichen. [Windows-Einrichtung](README.md#unter-windows)
+Im parallelen Windows-Pilot prüft `tapi-probe dial 10005` den Weg von TAPI bis zum echten Echo-Anruf. Danach wird `Streetblock SIP` in Cobra mit einem Testkontakt als aus- und eingehende Leitung geprüft. Die Abnahme umfasst Klickwahl, Rufnummernzuordnung mit `+49` und `0` und Auflegen von beiden Seiten. TAPI-Aktivitäten lassen sich dabei über den Probe und die Gesprächsereignisse des Rust-Clients vergleichen. [Windows-Einrichtung](README.de.md#unter-windows)
 
 ## Audiopfad und Telefonmenü
 

@@ -1,0 +1,10 @@
+{
+  "sip": {
+    "address": "sip:1001@pbx.example.net",
+    "registrar": null,
+    "auth_user": null,
+    "ca_pem": null,
+    "system_tls": true
+  },
+  "audio_codec": "G722"
+}
