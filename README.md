@@ -56,7 +56,7 @@ In diesem Modus verbindet sich der Client ohne SIP-Anmeldung mit der konfigurier
 
 ### Klassisches SIP/TLS mit SRTP ausprobieren
 
-Das optionale Profil verwendet SIP/TLS zum Outbound-Proxy und PCMA mit SDES-SRTP für Audio. PCMA muss in den Codec-Einstellungen enthalten sein. Der Client verwendet denselben SIP-Login, dieselbe Konsolensteuerung und dieselbe TAPI-Anbindung.
+Das optionale Profil verwendet SIP/TLS zum Outbound-Proxy und SDES-SRTP für Audio. Es bietet die konfigurierten Codecs G.722 und PCMA in der eingestellten Reihenfolge an. Standardmäßig ist PCMA aktiv. Für HD mit PCMA als Fallback setze `"audio_codecs": ["G722", "PCMA"]`. Mit `"audio_codec": "G722"` legst du G.722 als einzigen Sprachcodec fest. Der Client verwendet denselben SIP-Login, dieselbe Konsolensteuerung und dieselbe TAPI-Anbindung.
 
 ```bash
 cargo run --locked --features headset,classic-sip --bin sip-tapi -- --config config.local.json --sip-tls sip.sipgate.de
@@ -158,4 +158,4 @@ cargo test --locked --features headset
 
 Die Loopback-Tests verwenden einen lokalen SIP/WSS-Server und temporäre Zertifikate. Sie benötigen kein SIP-Konto. Die Tests für den Audiopfad arbeiten mit synthetischen Samples.
 
-Mit `cargo test --locked --features classic-sip` läuft zusätzlich ein PCMA-Anruf über lokales SIP/TLS und SRTP.
+Mit `cargo test --locked --features classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS und SRTP.

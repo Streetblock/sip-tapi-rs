@@ -146,7 +146,7 @@ impl SipClient {
     }
 
     /// Connect classic SIP/TLS with mandatory SDES-SRTP media for calls.
-    /// This profile requires the `classic-sip` feature and currently negotiates PCMA.
+    /// This profile requires the `classic-sip` feature and negotiates G.722 or PCMA.
     pub async fn connect_tls(
         config: &SipConfig,
         host: &str,
@@ -847,11 +847,7 @@ async fn create_media(
     codecs: &[AudioCodec],
 ) -> Result<Media> {
     if let Some(ip) = classic_ip {
-        ensure!(
-            codecs.contains(&AudioCodec::Pcma),
-            "classic SIP requires PCMA in the codec preferences"
-        );
-        Media::classic(ip).await
+        Media::classic(ip, codecs).await
     } else {
         Media::with_codecs(ice_servers, codecs).await
     }
