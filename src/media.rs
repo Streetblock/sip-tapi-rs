@@ -189,6 +189,8 @@ struct RtpClock {
     epoch: Instant,
     sequence: u16,
     dtmf: mpsc::Receiver<Vec<u8>>,
+    // Keep the predictor with the RTP stream even when an IVR prompt is interrupted.
+    g722_encoder: Option<(u32, Box<dyn Encoder>)>,
 }
 
 #[derive(Default)]
@@ -451,6 +453,7 @@ impl Media {
                     epoch: Instant::now(),
                     sequence,
                     dtmf: dtmf_receiver,
+                    g722_encoder: None,
                 })),
                 dtmf,
                 lead_in_frames: 0,
@@ -1559,7 +1562,20 @@ impl MediaPlayer {
                 / 1_000_000) as u32,
         );
         let payload_type = binding.voice.payload_type;
-        let mut encoder = codec.encoder();
+        let mut prompt_encoder;
+        let encoder = if codec == AudioCodec::G722 {
+            clock
+                .g722_encoder
+                .take_if(|(previous_ssrc, _)| *previous_ssrc != ssrc);
+            let (_, encoder) = clock
+                .g722_encoder
+                .get_or_insert_with(|| (ssrc, codec.encoder()));
+            encoder
+        } else {
+            clock.g722_encoder = None;
+            prompt_encoder = codec.encoder();
+            &mut prompt_encoder
+        };
         let mut marker = true;
         let mut dtmf_sequence = Vec::new().into_iter();
         let mut dtmf_event = None;
