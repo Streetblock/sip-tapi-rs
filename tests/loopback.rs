@@ -113,6 +113,42 @@ impl Pair {
         })
     }
 
+    #[cfg(feature = "classic-sip")]
+    async fn connect_classic(
+        alice_codecs: &[AudioCodec],
+        bob_codecs: &[AudioCodec],
+    ) -> Result<Self> {
+        let (listener, acceptor, config, cert_files) = local_registrar().await?;
+        let port = listener.local_addr()?.port();
+        let proxy = tokio::spawn(classic_proxy(listener, acceptor));
+        let bob_config = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..config.clone()
+        };
+        let (alice, mut bob) = tokio::try_join!(
+            SipClient::connect_tls(&config, "127.0.0.1", port, PASSWORD.into(), false),
+            SipClient::connect_tls(&bob_config, "127.0.0.1", port, PASSWORD.into(), true),
+        )?;
+        let (alice_media, bob_media) = tokio::try_join!(
+            alice.create_media(&[], alice_codecs),
+            bob.create_media(&[], bob_codecs),
+        )?;
+        let (alice_call, bob_call) = tokio::try_join!(
+            alice.dial("sip:bob@example.invalid", alice_media),
+            bob.answer_next(bob_media),
+        )?;
+        Ok(Self {
+            alice,
+            bob,
+            alice_call,
+            bob_call,
+            proxy,
+            guest_caller: false,
+            _cert_files: cert_files,
+        })
+    }
+
     async fn finish(mut self) -> Result<()> {
         let frame_size = self.alice_call.media.pcm_sample_rate()? as usize / 50;
         self.bob_call.hangup().await?;
@@ -1067,6 +1103,16 @@ async fn g722_prompt_continuity_over_wss() -> Result<()> {
     .await?
 }
 
+#[cfg(feature = "classic-sip")]
+#[tokio::test]
+async fn g722_prompt_continuity_over_tls() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let pair = Pair::connect_classic(&[AudioCodec::G722], &[AudioCodec::G722]).await?;
+        check_g722_prompt_continuity(pair).await
+    })
+    .await?
+}
+
 async fn check_g722_prompt_continuity(pair: Pair) -> Result<()> {
     // Both directions start with fresh encoders. Alice changes prompts at a
     // packet boundary while Bob plays the same samples in one call to play().
@@ -1580,37 +1626,13 @@ async fn classic_tls_authenticates_and_unregisters_on_one_verified_connection() 
 #[cfg(feature = "classic-sip")]
 async fn classic_sip_tls_call_carries_pcma_and_dtmf_over_srtp() -> Result<()> {
     timeout(TEST_DEADLINE, async {
-        let (listener, acceptor, config, cert_files) = local_registrar().await?;
-        let port = listener.local_addr()?.port();
-        let proxy = tokio::spawn(classic_proxy(listener, acceptor));
-        let bob_config = SipConfig {
-            address: "sip:bob@example.invalid".into(),
-            auth_user: Some("bob-auth".into()),
-            ..config.clone()
-        };
-        let (alice, mut bob) = tokio::try_join!(
-            SipClient::connect_tls(&config, "127.0.0.1", port, PASSWORD.into(), false),
-            SipClient::connect_tls(&bob_config, "127.0.0.1", port, PASSWORD.into(), true),
-        )?;
-        let (alice_media, bob_media) = tokio::try_join!(
-            alice.create_media(&[], &[AudioCodec::Pcma]),
-            bob.create_media(&[], &[AudioCodec::Pcma]),
-        )?;
+        let pair =
+            Pair::connect_classic(&[AudioCodec::G722, AudioCodec::Pcma], &[AudioCodec::Pcma])
+                .await?;
         let (rtp_sender, mut rtp_packets) = mpsc::unbounded_channel();
-        bob_media.observe_rtp(Arc::new(IncomingRtp(rtp_sender)));
-        let (alice_call, bob_call) = tokio::try_join!(
-            alice.dial("sip:bob@example.invalid", alice_media),
-            bob.answer_next(bob_media),
-        )?;
-        let pair = Pair {
-            alice,
-            bob,
-            alice_call,
-            bob_call,
-            proxy,
-            guest_caller: false,
-            _cert_files: cert_files,
-        };
+        pair.bob_call
+            .media
+            .observe_rtp(Arc::new(IncomingRtp(rtp_sender)));
         assert_eq!(pair.alice_call.media.audio_codec()?, AudioCodec::Pcma);
         assert_eq!(pair.bob_call.media.audio_codec()?, AudioCodec::Pcma);
         let (mut alice_pcm, alice_driver) = pair.alice_call.media.open_pcm()?;
@@ -1658,6 +1680,50 @@ async fn classic_sip_tls_call_carries_pcma_and_dtmf_over_srtp() -> Result<()> {
     })
     .await
     .context("classic SIP/TLS call loopback timed out")?
+}
+
+#[tokio::test]
+#[cfg(feature = "classic-sip")]
+async fn classic_sip_tls_call_carries_g722_and_dtmf_over_srtp() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let mut pair =
+            Pair::connect_classic(&[AudioCodec::G722], &[AudioCodec::Pcma, AudioCodec::G722])
+                .await?;
+        for media in [&pair.alice_call.media, &pair.bob_call.media] {
+            assert_eq!(media.audio_codec()?, AudioCodec::G722);
+            assert_eq!(media.pcm_sample_rate()?, 16_000);
+        }
+
+        let (sender, mut packets) = mpsc::unbounded_channel();
+        pair.bob_call
+            .media
+            .observe_rtp(Arc::new(IncomingRtp(sender)));
+        let alice_player = pair.alice_call.media.player();
+        let bob_player = pair.bob_call.media.player();
+        let mut alice_audio = pair.alice_call.media.take_pcm()?;
+        let mut bob_audio = pair.bob_call.media.take_pcm()?;
+        let from_alice = wideband_test_tone(1_000.0).repeat(3);
+        let from_bob = wideband_test_tone(5_000.0);
+        let check_rtp = async {
+            let first = packets
+                .recv()
+                .await
+                .context("missing first G.722 RTP packet")?;
+            assert_eq!(first.header.payload_type, 9);
+            assert_eq!(first.payload.len(), 160);
+            check_dtmf_timing(&alice_player, &mut packets, 9, 101, 160).await
+        };
+        tokio::try_join!(
+            alice_player.play(&from_alice),
+            bob_player.play(&from_bob),
+            check_wideband_tone(&mut alice_audio, 5_000.0, 3_000.0),
+            check_wideband_tone(&mut bob_audio, 1_000.0, 5_000.0),
+            check_rtp,
+        )?;
+        pair.finish().await
+    })
+    .await
+    .context("classic SIP/TLS G.722 loopback timed out")?
 }
 
 #[cfg(feature = "classic-sip")]
@@ -1729,7 +1795,20 @@ fn check_classic_sdp(message: &SipMessage) -> Result<()> {
             audio.nth(1) == Some("RTP/SAVP"),
             "classic audio must use RTP/SAVP"
         );
-        ensure!(audio.any(|pt| pt == "8"), "classic SDP must offer PCMA");
+        let mut voice = false;
+        for payload in audio {
+            let mapping = match payload {
+                "8" => "a=rtpmap:8 PCMA/8000",
+                "9" => "a=rtpmap:9 G722/8000",
+                _ => continue,
+            };
+            ensure!(
+                sdp.lines().any(|line| line == mapping),
+                "classic SDP has an incorrect mapping for payload {payload}"
+            );
+            voice = true;
+        }
+        ensure!(voice, "classic SDP has no PCMA or G.722 payload");
         ensure!(
             sdp.lines().any(|line| line.starts_with("a=crypto:")),
             "classic SDP must negotiate SRTP keys"

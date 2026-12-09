@@ -395,8 +395,8 @@ impl Media {
         Ok(media)
     }
 
-    pub(crate) async fn classic(ip: IpAddr) -> Result<Self> {
-        let media = ClassicMedia::bind(ip).await?;
+    pub(crate) async fn classic(ip: IpAddr, codecs: &[AudioCodec]) -> Result<Self> {
+        let media = ClassicMedia::bind(ip, codecs).await?;
         let (state, peer) = watch::channel(PeerConnectionState::New);
         let (_, ice) = watch::channel(IceConnectionState::Unspecified);
         let (_, dtls) = watch::channel(DtlsTransportState::Unspecified);
@@ -622,21 +622,14 @@ impl Media {
             .unwrap_or_else(|error| error.into_inner());
         ensure!(!self.stop.is_cancelled(), "the media connection is closed");
         ensure!(binding.is_none(), "classic media is already connected");
-        let voice = AudioPayload {
-            codec: AudioCodec::Pcma,
-            payload_type: AudioCodec::Pcma.payload_type(),
-        };
-        let negotiation = AudioNegotiation {
-            primary: voice,
-            receive: vec![voice],
-        };
+        let negotiation = connection.audio().clone();
         let dtmf = connection.dtmf().map(|(payload_type, events)| DtmfBinding {
             payload_type,
             events,
         });
         *binding = Some(Arc::new(AudioBinding {
             writer: RtpWriter::Classic(connection.clone()),
-            voice,
+            voice: negotiation.primary,
             dtmf,
         }));
         track.set_negotiation(Some(negotiation.clone()));
