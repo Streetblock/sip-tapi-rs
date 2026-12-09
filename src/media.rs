@@ -10,6 +10,7 @@ use audio_codec::{
     BoxedResampler, CodecType, Decoder, Encoder, create_decoder, create_encoder,
     create_opus_encoder,
 };
+use bytes::BytesMut;
 use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
@@ -1569,6 +1570,7 @@ impl MediaPlayer {
             prompt_encoder = codec.encoder();
             &mut prompt_encoder
         };
+        let mut g722_buffer = (codec == AudioCodec::G722).then(BytesMut::new);
         let mut marker = true;
         let mut dtmf_sequence = Vec::new().into_iter();
         let mut dtmf_event = None;
@@ -1596,6 +1598,17 @@ impl MediaPlayer {
                 marker = true;
                 packet
             } else {
+                let payload = if let Some(buffer) = &mut g722_buffer {
+                    // The 64 kbit/s G.722 mode emits one byte per sample pair.
+                    buffer.resize(frame.len().div_ceil(2), 0);
+                    let written = encoder
+                        .encode_into(frame, buffer)
+                        .context("could not encode an audio frame")?;
+                    buffer.truncate(written);
+                    std::mem::take(buffer).freeze()
+                } else {
+                    encoder.encode(frame).into()
+                };
                 let packet = RtpPacket {
                     header: Header {
                         version: 2,
@@ -1606,7 +1619,7 @@ impl MediaPlayer {
                         ssrc,
                         ..Default::default()
                     },
-                    payload: encoder.encode(frame).into(),
+                    payload,
                 };
                 marker = false;
                 dtmf_gap = false;
@@ -1626,6 +1639,14 @@ impl MediaPlayer {
             {
                 observer.on_egress(&packet);
                 observer.on_send_complete(packet.header.payload_type);
+            }
+            if packet.header.payload_type == payload_type
+                && let Some(buffer) = &mut g722_buffer
+            {
+                // A transport or observer may still own a copy of the payload.
+                *buffer = std::mem::take(&mut packet.payload)
+                    .try_into_mut()
+                    .unwrap_or_default();
             }
             clock.sequence = clock.sequence.wrapping_add(1);
             timestamp = timestamp.wrapping_add(rtp_ticks);
