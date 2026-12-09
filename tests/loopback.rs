@@ -916,6 +916,17 @@ impl RtpObserver for IncomingRtp {
     }
 }
 
+#[cfg(feature = "classic-sip")]
+#[derive(Default)]
+struct FirstOutgoingRtp(std::sync::OnceLock<RtpPacket>);
+
+#[cfg(feature = "classic-sip")]
+impl RtpObserver for FirstOutgoingRtp {
+    fn on_egress(&self, packet: &RtpPacket) {
+        self.0.get_or_init(|| packet.clone());
+    }
+}
+
 #[tokio::test]
 async fn in_call_dtmf_preserves_the_audio_rtp_stream() -> Result<()> {
     timeout(TEST_DEADLINE, async {
@@ -1846,6 +1857,8 @@ async fn classic_sip_tls_call_carries_g722_and_dtmf_over_srtp() -> Result<()> {
             assert_eq!(media.pcm_sample_rate()?, 16_000);
         }
 
+        let retained = Arc::new(FirstOutgoingRtp::default());
+        pair.alice_call.media.observe_rtp(retained.clone());
         let (sender, mut packets) = mpsc::unbounded_channel();
         pair.bob_call
             .media
@@ -1872,6 +1885,14 @@ async fn classic_sip_tls_call_carries_g722_and_dtmf_over_srtp() -> Result<()> {
             check_wideband_tone(&mut bob_audio, 1_000.0, 5_000.0),
             check_rtp,
         )?;
+        let first = retained
+            .0
+            .get()
+            .context("missing retained outbound G.722 RTP")?;
+        assert_eq!(first.header.payload_type, 9);
+        let expected =
+            audio_codec::create_encoder(audio_codec::CodecType::G722).encode(&from_alice[..320]);
+        assert_eq!(first.payload.as_ref(), expected.as_slice());
         pair.finish().await
     })
     .await
