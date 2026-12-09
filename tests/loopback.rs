@@ -1212,6 +1212,92 @@ async fn check_headless_ivr(
 }
 
 #[tokio::test]
+async fn g722_prompt_continuity_over_wss() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        check_g722_prompt_continuity(Pair::connect(AudioCodec::G722, false).await?).await
+    })
+    .await?
+}
+
+async fn check_g722_prompt_continuity(pair: Pair) -> Result<()> {
+    // Both directions start with fresh encoders. Alice changes prompts at a
+    // packet boundary while Bob plays the same samples in one call to play().
+    let first = wideband_test_tone(700.0);
+    let second = wideband_test_tone(2_300.0);
+    let second = &second[..second.len() - 1];
+    let continuous = [first.as_slice(), second].concat();
+    let (to_bob, mut split_packets) = mpsc::unbounded_channel();
+    let (to_alice, mut continuous_packets) = mpsc::unbounded_channel();
+    pair.bob_call
+        .media
+        .observe_rtp(Arc::new(IncomingRtp(to_bob)));
+    pair.alice_call
+        .media
+        .observe_rtp(Arc::new(IncomingRtp(to_alice)));
+    let alice = pair.alice_call.media.player();
+    let bob = pair.bob_call.media.player();
+    let split = async {
+        alice.play(&first).await?;
+        alice.play(second).await
+    };
+    tokio::try_join!(split, bob.play(&continuous))?;
+    for frame in 0..continuous.len().div_ceil(320) {
+        let split = split_packets
+            .recv()
+            .await
+            .context("missing split-prompt packet")?;
+        let reference = continuous_packets
+            .recv()
+            .await
+            .context("missing continuous packet")?;
+        assert_eq!(
+            (split.header.payload_type, reference.header.payload_type),
+            (9, 9)
+        );
+        assert_eq!(reference.payload.len(), 160);
+        ensure!(
+            split.payload == reference.payload,
+            "G.722 payload differs at frame {frame}"
+        );
+    }
+    pair.finish().await
+}
+
+#[tokio::test]
+async fn g722_barge_in_keeps_the_encoder_state_of_sent_frames() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let pair = Pair::connect(AudioCodec::G722, false).await?;
+        let (sender, mut packets) = mpsc::unbounded_channel();
+        pair.bob_call.media.observe_rtp(Arc::new(IncomingRtp(sender)));
+        let player = pair.alice_call.media.player();
+        let welcome = wideband_test_tone(700.0);
+        let replacement = wideband_test_tone(2_300.0);
+        let replacement = &replacement[..320];
+
+        tokio::select! {
+            done = player.play(&welcome) => anyhow::bail!("welcome ended before barge-in: {done:?}"),
+            packet = packets.recv() => assert!(packet.context("missing welcome")?.header.marker),
+        }
+        player.play(replacement).await?;
+        // Packets already in flight at interruption still belong to the welcome.
+        let mut sent_frames = 1;
+        let first_replacement = loop {
+            let packet = packets.recv().await.context("missing replacement prompt")?;
+            if packet.header.marker {
+                break packet;
+            }
+            sent_frames += 1;
+        };
+        assert!(sent_frames * 320 < welcome.len());
+        let mut reference = audio_codec::create_encoder(audio_codec::CodecType::G722);
+        reference.encode(&welcome[..sent_frames * 320]);
+        assert_eq!(first_replacement.payload.as_ref(), reference.encode(replacement));
+        pair.finish().await
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn g722_dtmf_uses_payload_9_voice_and_8khz_timing() -> Result<()> {
     timeout(TEST_DEADLINE, async {
         let pair = Pair::connect(AudioCodec::G722, false).await?;
