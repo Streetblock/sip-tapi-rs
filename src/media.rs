@@ -188,6 +188,7 @@ pub struct MediaPlayer {
 
 struct RtpClock {
     epoch: Instant,
+    next_send_at: Instant,
     sequence: u16,
     dtmf: mpsc::Receiver<Vec<u8>>,
     // Keep the predictor with the RTP stream even when an IVR prompt is interrupted.
@@ -221,6 +222,8 @@ struct AudioBinding {
 enum RtpWriter {
     WebRtc(TrackLocalContext),
     Classic(Arc<ClassicConnection>),
+    #[cfg(test)]
+    Test(mpsc::UnboundedSender<(Header, tokio::sync::oneshot::Sender<()>)>),
 }
 
 #[derive(Clone, Copy)]
@@ -444,6 +447,7 @@ impl Media {
             drop(dtmf_broadcast);
         });
         let (dtmf, dtmf_receiver) = mpsc::channel(8);
+        let epoch = Instant::now();
         Self {
             transport,
             player: MediaPlayer {
@@ -451,7 +455,8 @@ impl Media {
                 observers,
                 stop: stop.clone(),
                 clock: Arc::new(Mutex::new(RtpClock {
-                    epoch: Instant::now(),
+                    epoch,
+                    next_send_at: epoch,
                     sequence,
                     dtmf: dtmf_receiver,
                     g722_encoder: None,
@@ -1380,6 +1385,8 @@ impl AudioBinding {
         match &self.writer {
             RtpWriter::WebRtc(context) => context.ssrc(),
             RtpWriter::Classic(connection) => connection.ssrc(),
+            #[cfg(test)]
+            RtpWriter::Test(_) => 1,
         }
     }
 
@@ -1387,6 +1394,13 @@ impl AudioBinding {
         let context = match &self.writer {
             RtpWriter::WebRtc(context) => context,
             RtpWriter::Classic(connection) => return connection.send_rtp(packet).await,
+            #[cfg(test)]
+            RtpWriter::Test(packets) => {
+                let (complete, wait_for_completion) = tokio::sync::oneshot::channel();
+                packets.send((packet.header.clone(), complete))?;
+                wait_for_completion.await?;
+                return Ok(packet.payload.len());
+            }
         };
         if let Some(mid) = context.mid()
             && let Some(extension) = context
@@ -1550,7 +1564,7 @@ impl MediaPlayer {
         } else {
             None
         };
-        let start = Instant::now();
+        let start = Instant::now().max(clock.next_send_at);
         let mut timestamp = ssrc.wrapping_add(
             (start.duration_since(clock.epoch).as_micros() * u128::from(codec.rtp_rate())
                 / 1_000_000) as u32,
@@ -1629,6 +1643,11 @@ impl MediaPlayer {
                 !packet.payload.is_empty(),
                 "could not encode an audio frame"
             );
+            // The write can protect or send the packet before it finishes. If
+            // playback is dropped, the next prompt must start with a fresh slot.
+            clock.sequence = clock.sequence.wrapping_add(1);
+            clock.next_send_at =
+                (scheduled_at + FRAME_DURATION).max(Instant::now() + MIN_FRAME_SPACING);
             let bytes = binding.write_rtp(&mut packet).await?;
             ensure!(bytes != 0, "the audio track has no active transport");
             for observer in self
@@ -1648,10 +1667,10 @@ impl MediaPlayer {
                     .try_into_mut()
                     .unwrap_or_default();
             }
-            clock.sequence = clock.sequence.wrapping_add(1);
             timestamp = timestamp.wrapping_add(rtp_ticks);
             // Stay on the 20 ms grid while limiting catch-up after a late wake.
-            Ok((scheduled_at + FRAME_DURATION).max(Instant::now() + MIN_FRAME_SPACING))
+            clock.next_send_at = clock.next_send_at.max(Instant::now() + MIN_FRAME_SPACING);
+            Ok(clock.next_send_at)
         };
 
         let mut send_at = start;
@@ -1902,6 +1921,69 @@ async fn receive_pcm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resumed_playback_uses_a_fresh_rtp_slot_after_a_cancelled_write() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (send_packet, mut packets) = mpsc::unbounded_channel();
+            let voice = AudioPayload {
+                codec: AudioCodec::Pcma,
+                payload_type: AudioCodec::Pcma.payload_type(),
+            };
+            let track = Arc::new(AudioTrack {
+                negotiation: RwLock::new(Some(AudioNegotiation {
+                    primary: voice,
+                    receive: vec![voice],
+                })),
+                binding: RwLock::new(Some(Arc::new(AudioBinding {
+                    writer: RtpWriter::Test(send_packet),
+                    voice,
+                    dtmf: None,
+                }))),
+            });
+            let (dtmf, digits) = mpsc::channel(1);
+            let epoch = Instant::now();
+            let player = MediaPlayer {
+                track,
+                observers: RtpObservers::default(),
+                stop: CancellationToken::new(),
+                clock: Arc::new(Mutex::new(RtpClock {
+                    epoch,
+                    next_send_at: epoch,
+                    sequence: u16::MAX,
+                    dtmf: digits,
+                    g722_encoder: None,
+                })),
+                dtmf,
+                lead_in_frames: 0,
+            };
+            let frame = [2_000; PHONE_RATE / 50];
+            let mut interrupted = Box::pin(player.play(&frame));
+            let (first, complete_first) = tokio::select! {
+                packet = packets.recv() => packet.context("missing first RTP packet")?,
+                result = &mut interrupted => bail!("first write completed before cancellation: {result:?}"),
+            };
+            // The packet has reached the transport, but the write is still waiting for completion.
+            drop(interrupted);
+            assert!(complete_first.is_closed());
+
+            let receive_next = async {
+                let (next, complete_next) = packets.recv().await.context("missing resumed RTP packet")?;
+                complete_next.send(()).map_err(|_| anyhow::anyhow!("resumed write was cancelled"))?;
+                Ok::<_, anyhow::Error>(next)
+            };
+            let ((), next) = tokio::try_join!(player.play(&frame), receive_next)?;
+            assert_eq!(next.sequence_number, first.sequence_number.wrapping_add(1));
+            let elapsed_ticks = next.timestamp.wrapping_sub(first.timestamp);
+            assert!(
+                (voice.codec.rtp_rate() / 50..u32::MAX / 2).contains(&elapsed_ticks),
+                "the resumed packet reused the previous RTP time slot"
+            );
+            Ok(())
+        })
+        .await
+        .context("cancelled RTP write regression test timed out")?
+    }
 
     #[test]
     fn g722_receive_matches_a_narrowband_pcm_port() -> Result<()> {
