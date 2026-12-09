@@ -1,0 +1,9 @@
+{
+  "sip": {
+    "wss_url": "wss://sip.sipgate.de",
+    "address": "sip:1234567e0@sipgate.de",
+    "auth_user": "1234567e0",
+    "system_tls": true
+  },
+  "audio_codecs": ["OPUS", "PCMU", "PCMA"]
+}

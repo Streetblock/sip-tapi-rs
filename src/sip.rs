@@ -1,6 +1,8 @@
-use std::io::BufReader;
+use std::fmt;
+use std::future::pending;
+use std::io::{self, BufReader};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,8 +25,9 @@ use rsipstack::transport::{SipAddr, SipConnection, TransportEvent, TransportLaye
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, interval_at, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::{Error as WebSocketError, ProtocolError};
 use tokio_tungstenite::tungstenite::http::header::{ORIGIN, SEC_WEBSOCKET_PROTOCOL};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{
@@ -42,6 +45,18 @@ const SIP_TIMEOUT: Duration = Duration::from_secs(15);
 const SDP_CONTENT_TYPE: &str = "application/sdp";
 
 type SipSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// A temporary signaling failure. A new SIP connection can be attempted.
+#[derive(Debug)]
+pub struct SipUnavailable;
+
+impl fmt::Display for SipUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SIP signaling unavailable")
+    }
+}
+
+impl std::error::Error for SipUnavailable {}
 
 enum SignalingTarget<'a> {
     Wss,
@@ -61,6 +76,7 @@ pub struct SipClient {
     pending: mpsc::Receiver<IncomingCall>,
     call_slot: Arc<Semaphore>,
     stop: CancellationToken,
+    failure: Arc<OnceLock<String>>,
     classic_ip: Option<IpAddr>,
 }
 
@@ -236,7 +252,7 @@ impl SipClient {
                 (SignalingSocket::Wss(Box::new(socket)), flow, contact, None)
             }
             SignalingTarget::Tls { host, port } => {
-                let socket = tls::TlsSocket::connect(config, host, port).await?;
+                let socket = tls::TlsSocket::connect(tls_connector(config)?, host, port).await?;
                 let local_addr = socket.local_addr()?;
                 let flow = SipAddr {
                     r#type: Some(Transport::Tls),
@@ -254,6 +270,7 @@ impl SipClient {
         };
         contact.auth = Some(identity.clone());
         let stop = CancellationToken::new();
+        let failure = Arc::new(OnceLock::new());
         let startup = stop.clone().drop_guard();
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let (outgoing_tx, outgoing_rx) = mpsc::channel(64);
@@ -283,9 +300,10 @@ impl SipClient {
 
         tokio::spawn(async move { endpoint.serve().await });
         let flow_stop = stop.clone();
+        let flow_failure = Arc::clone(&failure);
         tokio::spawn(async move {
             let _close_flow = flow_stop.clone().drop_guard();
-            let _ = match socket {
+            let result = match socket {
                 SignalingSocket::Wss(socket) => {
                     serve_wss(
                         *socket,
@@ -303,17 +321,24 @@ impl SipClient {
                         .await
                 }
             };
+            if let Err(error) = result {
+                fail_signaling(&flow_stop, &flow_failure, error.to_string());
+            }
         });
         let dispatch_stop = stop.clone();
         let dispatch_dialogs = Arc::clone(&dialogs);
         let dispatch_slot = Arc::clone(&call_slot);
+        let dispatch_failure = Arc::clone(&failure);
         tokio::spawn(async move {
             loop {
                 let mut tx = tokio::select! {
                     () = dispatch_stop.cancelled() => return,
                     tx = transactions.recv() => match tx {
                         Some(tx) => tx,
-                        None => return,
+                        None => {
+                            fail_signaling(&dispatch_stop, &dispatch_failure, "incoming SIP transaction stream closed".into());
+                            return;
+                        }
                     },
                 };
                 if let Some(mut dialog) = dispatch_dialogs.match_dialog(&tx) {
@@ -379,7 +404,8 @@ impl SipClient {
                 .into(),
             ]);
             tokio::select! {
-                () = stop.cancelled() => bail!("the SIP connection closed during registration"),
+                biased;
+                () = stop.cancelled() => return Err(signaling_error(&failure)),
                 result = register(&mut registration, &registrar, REGISTER_EXPIRY) => result?,
             }
             let registration = Arc::new(Mutex::new(registration));
@@ -389,6 +415,7 @@ impl SipClient {
                 registrar.clone(),
                 stop.clone(),
                 refresh_stop.clone(),
+                Arc::clone(&failure),
             ));
             Some(RegisteredAccount {
                 registrar,
@@ -408,6 +435,7 @@ impl SipClient {
             pending,
             call_slot,
             stop,
+            failure,
             classic_ip,
         })
     }
@@ -467,7 +495,7 @@ impl SipClient {
             loop {
                 tokio::select! {
                     biased;
-                    () = self.stop.cancelled() => bail!("the SIP connection closed during the INVITE"),
+                    () = self.stop.cancelled() => return Err(signaling_error(&self.failure)),
                     () = &mut deadline => bail!("INVITE timed out"),
                     state = states.recv(), if ringback.is_some() => {
                         match state {
@@ -523,8 +551,9 @@ impl SipClient {
                 mut transaction,
                 permit,
             } = tokio::select! {
-                () = self.stop.cancelled() => bail!("the SIP connection was lost while waiting for calls"),
-                call = self.pending.recv() => call.context("incoming SIP channel closed")?,
+                biased;
+                () = self.stop.cancelled() => return Err(signaling_error(&self.failure)),
+                call = self.pending.recv() => call.ok_or_else(|| signaling_error(&self.failure))?,
             };
             let offer = match sdp_text(&transaction.original.headers, transaction.original.body()) {
                 Ok(sdp) => sdp.to_owned(),
@@ -893,19 +922,65 @@ fn sdp_text<'a>(headers: &rsipstack::sip::Headers, body: &'a [u8]) -> Result<&'a
     std::str::from_utf8(body).context("SIP SDP is not UTF-8")
 }
 
+fn fail_signaling(stop: &CancellationToken, failure: &OnceLock<String>, reason: String) {
+    if !stop.is_cancelled() {
+        let _ = failure.set(reason);
+        stop.cancel();
+    }
+}
+
+fn signaling_error(failure: &OnceLock<String>) -> anyhow::Error {
+    anyhow::anyhow!(failure.get().cloned().unwrap_or_else(|| "incoming SIP channel closed".into()))
+        .context(SipUnavailable)
+}
+
+fn retryable_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500..=599)
+}
+
 async fn register(registration: &mut Registration, registrar: &Uri, expires: u32) -> Result<()> {
     let response = timeout(
         SIP_TIMEOUT,
         registration.register(registrar.clone(), Some(expires)),
     )
     .await
-    .context("SIP REGISTER timed out")??;
-    ensure!(
-        response.status_code == StatusCode::OK,
-        "SIP REGISTER failed with {}",
-        response.status_code
-    );
-    Ok(())
+    .context("SIP REGISTER timed out")
+    .context(SipUnavailable)?
+    .map_err(registration_error)?;
+    if response.status_code == StatusCode::OK {
+        return Ok(());
+    }
+    let status = u16::from(response.status_code);
+    let error = anyhow::anyhow!("SIP REGISTER rejected with status {status}");
+    if retryable_status(status) {
+        Err(error.context(SipUnavailable))
+    } else {
+        Err(error)
+    }
+}
+
+fn registration_error(error: rsipstack::Error) -> anyhow::Error {
+    use rsipstack::Error;
+
+    match error {
+        Error::DialogError(reason, _, _) if reason == "registration transaction is already terminated" => {
+            anyhow::anyhow!("SIP REGISTER ended before a final response").context(SipUnavailable)
+        }
+        Error::DialogError(_, _, status) => {
+            let status = u16::from(status);
+            let error = anyhow::anyhow!("SIP REGISTER failed with status {status}");
+            if retryable_status(status) {
+                error.context(SipUnavailable)
+            } else {
+                error
+            }
+        }
+        Error::TransportLayerError(..) | Error::IoError(_) | Error::EndpointError(_)
+        | Error::DnsResolutionError(_) | Error::TransactionError(..) => {
+            anyhow::anyhow!("SIP REGISTER transport or transaction failed").context(SipUnavailable)
+        }
+        _ => anyhow::anyhow!("SIP REGISTER could not process the response"),
+    }
 }
 
 async fn refresh_registration(
@@ -913,6 +988,7 @@ async fn refresh_registration(
     registrar: Uri,
     connection: CancellationToken,
     stop: CancellationToken,
+    failure: Arc<OnceLock<String>>,
 ) {
     loop {
         let expires = registration.lock().await.expires();
@@ -925,8 +1001,8 @@ async fn refresh_registration(
         tokio::select! {
             () = stop.cancelled() => return,
             result = register(&mut registration, &registrar, REGISTER_EXPIRY) => {
-                if result.is_err() {
-                    connection.cancel();
+                if let Err(error) = result {
+                    fail_signaling(&connection, &failure, format!("SIP registration refresh failed: {error:#}"));
                     return;
                 }
             }
@@ -948,13 +1024,15 @@ async fn connect_wss(config: &SipConfig) -> Result<SipSocket> {
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(128 * 1024))
         .max_frame_size(Some(128 * 1024));
+    let connector = tls_connector(config)?;
     let (socket, response) = timeout(
         SIP_TIMEOUT,
-        connect_async_tls_with_config(request, Some(ws_config), true, Some(tls_connector(config)?)),
+        connect_async_tls_with_config(request, Some(ws_config), true, Some(connector)),
     )
     .await
-    .context("WSS handshake timed out")?
-    .context("WSS handshake failed")?;
+    .context("WSS handshake timed out")
+    .context(SipUnavailable)?
+    .map_err(wss_handshake_error)?;
     ensure!(
         response
             .headers()
@@ -963,6 +1041,41 @@ async fn connect_wss(config: &SipConfig) -> Result<SipSocket> {
         "the WSS server did not negotiate the SIP subprotocol"
     );
     Ok(socket)
+}
+
+fn wss_handshake_error(error: WebSocketError) -> anyhow::Error {
+    let retry = match &error {
+        WebSocketError::Http(response) => retryable_status(response.status().as_u16()),
+        WebSocketError::Io(error) => retryable_io(error),
+        WebSocketError::ConnectionClosed
+        | WebSocketError::Protocol(ProtocolError::HandshakeIncomplete | ProtocolError::ResetWithoutClosingHandshake) => true,
+        _ => false,
+    };
+    let error = anyhow::anyhow!("WSS handshake failed: {}", wss_error_kind(error));
+    if retry {
+        error.context(SipUnavailable)
+    } else {
+        error
+    }
+}
+
+fn retryable_io(error: &io::Error) -> bool {
+    // Rustls reports certificate verification and invalid TLS data as InvalidData.
+    !matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+        | io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported)
+}
+
+fn wss_error_kind(error: WebSocketError) -> String {
+    match error {
+        WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed => "connection closed".into(),
+        WebSocketError::Io(error) => format!("I/O error ({:?})", error.kind()),
+        WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "connection reset without a close frame".into(),
+        WebSocketError::Protocol(ProtocolError::HandshakeIncomplete) => "peer ended the WebSocket handshake".into(),
+        WebSocketError::Protocol(_) => "WebSocket protocol error".into(),
+        WebSocketError::Http(response) => format!("HTTP status {}", response.status().as_u16()),
+        WebSocketError::Tls(_) => "TLS negotiation failed".into(),
+        _ => "invalid WebSocket request, response or frame".into(),
+    }
 }
 
 fn tls_connector(config: &SipConfig) -> Result<Connector> {
@@ -1007,40 +1120,75 @@ async fn serve_wss(
 ) -> Result<()> {
     let interval = Duration::from_secs(25);
     let mut keepalive = interval_at(Instant::now() + interval, interval);
-    loop {
+    keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ping_sequence = 0u64;
+    let mut outstanding_ping = None;
+    let result = loop {
+        let pong_deadline = outstanding_ping.map(|(_, deadline)| deadline);
         let write = tokio::select! {
-            () = stop.cancelled() => break,
-            _ = keepalive.tick() => Message::Ping(bytes::Bytes::new()),
+            () = stop.cancelled() => break Ok(()),
+            () = async {
+                match pong_deadline {
+                    Some(deadline) => sleep_until(deadline).await,
+                    None => pending().await,
+                }
+            } => break Err(anyhow::anyhow!("SIP WebSocket keepalive timed out")),
+            _ = keepalive.tick(), if outstanding_ping.is_none() => {
+                ping_sequence = ping_sequence.wrapping_add(1);
+                let payload = ping_sequence.to_be_bytes();
+                outstanding_ping = Some((payload, Instant::now() + SIP_TIMEOUT));
+                Message::Ping(bytes::Bytes::copy_from_slice(&payload))
+            },
             event = outgoing.recv() => match event {
                 Some(TransportEvent::Incoming(sip, ..)) => match String::from_utf8(sip.to_bytes()) {
                     Ok(text) => Message::Text(text.into()),
                     Err(error) => Message::Binary(error.into_bytes().into()),
                 },
                 Some(_) => continue,
-                None => break,
+                None => break Err(anyhow::anyhow!("outgoing SIP transaction stream closed")),
             },
             message = socket.next() => {
-                let payload = match message.transpose()? {
+                let message = message.transpose().map_err(|error| {
+                    anyhow::anyhow!("SIP WebSocket read failed: {}", wss_error_kind(error))
+                })?;
+                let payload = match message {
                     Some(Message::Text(text)) => text.into(),
                     Some(Message::Binary(bytes)) => bytes,
                     Some(Message::Ping(_)) => {
-                        timeout(SIP_TIMEOUT, socket.flush()).await??;
+                        outstanding_ping = None;
+                        timeout(SIP_TIMEOUT, socket.flush()).await
+                            .context("SIP WebSocket sending Pong timed out")?
+                            .map_err(|error| anyhow::anyhow!("SIP WebSocket sending Pong failed: {}", wss_error_kind(error)))?;
                         continue;
                     }
-                    Some(Message::Close(_)) | None => break,
+                    Some(Message::Pong(payload)) => {
+                        if outstanding_ping.is_some_and(|(sequence, _)| payload.as_ref() == sequence) {
+                            outstanding_ping = None;
+                        }
+                        continue;
+                    }
+                    Some(Message::Close(Some(frame))) => break Err(anyhow::anyhow!(
+                        "SIP WebSocket received a close frame (status {})", u16::from(frame.code)
+                    )),
+                    Some(Message::Close(None)) => break Err(anyhow::anyhow!("SIP WebSocket received a close frame")),
+                    None => break Err(anyhow::anyhow!("SIP WebSocket peer ended the stream")),
                     Some(_) => continue,
                 };
+                outstanding_ping = None;
                 if payload.as_ref() != b"\r\n\r\n" {
                     if let Ok(sip) = SipMessage::try_from(payload.as_ref()) {
-                        incoming.send(TransportEvent::Incoming(sip, connection.clone(), flow.clone()))?;
+                        incoming.send(TransportEvent::Incoming(sip, connection.clone(), flow.clone()))
+                            .map_err(|_| anyhow::anyhow!("SIP transaction receiver closed"))?;
                     }
                     continue;
                 }
                 Message::Text("\r\n".into())
             }
         };
-        timeout(SIP_TIMEOUT, socket.send(write)).await??;
-    }
+        timeout(SIP_TIMEOUT, socket.send(write)).await
+            .context("SIP WebSocket write timed out")?
+            .map_err(|error| anyhow::anyhow!("SIP WebSocket write failed: {}", wss_error_kind(error)))?;
+    };
     let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
-    Ok(())
+    result
 }
