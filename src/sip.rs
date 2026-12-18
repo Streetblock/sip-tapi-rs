@@ -38,7 +38,10 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{AudioCodec, IceServerConfig, SipConfig};
 use crate::media::Media;
 
+mod hold;
 mod tls;
+
+pub(crate) const MAX_CALLS: usize = 2;
 
 const REGISTER_EXPIRY: u32 = 600;
 const SIP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -73,7 +76,7 @@ pub struct SipClient {
     address: Uri,
     contact: Uri,
     account: Option<RegisteredAccount>,
-    pending: mpsc::Receiver<IncomingCall>,
+    pending: Mutex<mpsc::Receiver<IncomingCall>>,
     call_slot: Arc<Semaphore>,
     stop: CancellationToken,
     failure: Arc<OnceLock<String>>,
@@ -144,6 +147,7 @@ struct OutgoingDialog {
 
 pub struct Call {
     pub media: Media,
+    hold: hold::Hold,
     dialog: InviteDialog,
     states: DialogStateReceiver,
     stop: CancellationToken,
@@ -295,8 +299,9 @@ impl SipClient {
             .build();
         let mut transactions = endpoint.incoming_transactions()?;
         let dialogs = Arc::new(DialogLayer::new(endpoint.inner.clone()));
-        let call_slot = Arc::new(Semaphore::new(1));
-        let (pending_tx, pending) = mpsc::channel(1);
+        let capacity = if account.is_some() { MAX_CALLS } else { 1 };
+        let call_slot = Arc::new(Semaphore::new(capacity));
+        let (pending_tx, pending) = mpsc::channel(capacity);
 
         tokio::spawn(async move { endpoint.serve().await });
         let flow_stop = stop.clone();
@@ -346,6 +351,17 @@ impl SipClient {
                         Method::Bye | Method::Ack | Method::Cancel => {
                             let _ = dialog.handle(&mut tx).await;
                         }
+                        Method::Invite | Method::Update if dialog.state().is_confirmed() => {
+                            // A re-INVITE waits for its own ACK. Keep dispatching
+                            // other transactions, including BYE on either leg.
+                            let stop = dispatch_stop.clone();
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    () = stop.cancelled() => {}
+                                    _ = dialog.handle(&mut tx) => {}
+                                }
+                            });
+                        }
                         Method::Invite | Method::Update => {
                             let _ = tx.reply(StatusCode::NotAcceptableHere).await;
                         }
@@ -357,6 +373,11 @@ impl SipClient {
                         }
                     }
                 } else if tx.original.method == Method::Invite && receive_calls {
+                    // A stale re-INVITE must never ring as a new call.
+                    if !matches!(tx.original.to_header().and_then(|to| to.tag()), Ok(None)) {
+                        let _ = tx.reply(StatusCode::CallTransactionDoesNotExist).await;
+                        continue;
+                    }
                     match Arc::clone(&dispatch_slot).try_acquire_owned() {
                         Ok(permit) => {
                             if let Err(error) = pending_tx.try_send(IncomingCall {
@@ -432,12 +453,19 @@ impl SipClient {
             address,
             contact,
             account,
-            pending,
+            pending: Mutex::new(pending),
             call_slot,
             stop,
             failure,
             classic_ip,
         })
+    }
+
+    /// Reserve the second slot for an adapter that can only expose one call.
+    pub(crate) fn restrict_to_one_call(&self) -> Result<OwnedSemaphorePermit> {
+        Arc::clone(&self.call_slot)
+            .try_acquire_owned()
+            .context("could not reserve the second call slot")
     }
 
     pub async fn dial(&self, destination: &str, media: Media) -> Result<Call> {
@@ -458,7 +486,7 @@ impl SipClient {
         );
         let permit = Arc::clone(&self.call_slot)
             .try_acquire_owned()
-            .context("a call is already active")?;
+            .context("no free SIP call slot")?;
         let callee = parse_uri(destination, "destination")?;
         let sdp = media.offer().await?;
         let (credential, route_set) = match &self.account {
@@ -476,7 +504,7 @@ impl SipClient {
                 contact: self.contact.clone(),
                 credential,
                 content_type: Some(SDP_CONTENT_TYPE.into()),
-                offer: Some(sdp.into_bytes()),
+                offer: Some(sdp.as_bytes().to_vec()),
                 route_set,
                 ..Default::default()
             },
@@ -522,16 +550,21 @@ impl SipClient {
             "INVITE failed with {}",
             response.status_code
         );
-        let permit = outgoing.permit.take().context("missing SIP call slot")?;
-        let mut call = self.call(media, outgoing.dialog.clone(), states, permit);
-        let prepare = async {
-            let sdp = sdp_text(&response.headers, response.body())?;
-            call.media.apply_answer(sdp).await
+        // OutgoingDialog still owns the slot and sends BYE if setup fails.
+        let answer = sdp_text(&response.headers, response.body())?;
+        media.apply_answer(answer).await?;
+        let (hold, states) = hold::Hold::observe(&sdp, answer, true, media.remote_hold(), states);
+        let dialog = outgoing.dialog.clone();
+        let guard = DialogGuard::new(&self.dialogs, dialog.id());
+        let mut call = Call {
+            media,
+            hold,
+            dialog,
+            states,
+            stop: self.stop.clone(),
+            guard: Some(guard),
+            _permit: outgoing.permit.take().context("missing SIP call slot")?,
         };
-        if let Err(error) = prepare.await {
-            let _ = call.hangup().await;
-            return Err(error);
-        }
         call.wait_ready().await?;
         Ok(call)
     }
@@ -541,7 +574,7 @@ impl SipClient {
     }
 
     /// Respond with 180 Ringing and return an offer for a caller to answer or reject.
-    pub async fn next_offer(&mut self) -> Result<OfferedCall> {
+    pub async fn next_offer(&self) -> Result<OfferedCall> {
         ensure!(
             self.account.is_some(),
             "guest mode only supports outbound calls"
@@ -553,7 +586,11 @@ impl SipClient {
             } = tokio::select! {
                 biased;
                 () = self.stop.cancelled() => return Err(signaling_error(&self.failure)),
-                call = self.pending.recv() => call.ok_or_else(|| signaling_error(&self.failure))?,
+                // recv is cancellation-safe. No await follows a valid offer
+                // until ownership has passed to the returned OfferedCall.
+                call = async { self.pending.lock().await.recv().await } => {
+                    call.ok_or_else(|| signaling_error(&self.failure))?
+                }
             };
             let offer = match sdp_text(&transaction.original.headers, transaction.original.body()) {
                 Ok(sdp) => sdp.to_owned(),
@@ -609,24 +646,6 @@ impl SipClient {
                 pending.dialog.ringing(None, None)?;
             }
             return Ok(offered);
-        }
-    }
-
-    fn call(
-        &self,
-        media: Media,
-        dialog: InviteDialog,
-        states: DialogStateReceiver,
-        permit: OwnedSemaphorePermit,
-    ) -> Call {
-        let guard = DialogGuard::new(&self.dialogs, dialog.id());
-        Call {
-            media,
-            dialog,
-            states,
-            stop: self.stop.clone(),
-            guard: Some(guard),
-            _permit: permit,
         }
     }
 
@@ -739,13 +758,21 @@ impl OfferedCall {
         );
         pending.dialog.accept(
             Some(vec![Header::ContentType(SDP_CONTENT_TYPE.into())]),
-            Some(answer.into_bytes()),
+            Some(answer.as_bytes().to_vec()),
         )?;
         let pending = self.pending.take().context("missing SIP offer")?;
+        let (hold, states) = hold::Hold::observe(
+            &answer,
+            &self.offer,
+            false,
+            media.remote_hold(),
+            pending.states,
+        );
         let mut call = Call {
             media,
+            hold,
             dialog: pending.dialog,
-            states: pending.states,
+            states,
             stop: pending.stop,
             guard: Some(pending.guard),
             _permit: pending.permit,
@@ -765,6 +792,12 @@ impl Drop for OfferedCall {
 }
 
 impl Call {
+    /// Negotiate a direction-only hold or resume on the existing secure stream.
+    pub async fn set_held(&mut self, held: bool) -> Result<()> {
+        ensure!(!self.has_ended(), "the call has already ended");
+        self.hold.set_held(&self.dialog, &self.media, held).await
+    }
+
     pub fn has_ended(&self) -> bool {
         self.stop.is_cancelled() || self.dialog.state().is_terminated()
     }
@@ -930,8 +963,13 @@ fn fail_signaling(stop: &CancellationToken, failure: &OnceLock<String>, reason: 
 }
 
 fn signaling_error(failure: &OnceLock<String>) -> anyhow::Error {
-    anyhow::anyhow!(failure.get().cloned().unwrap_or_else(|| "incoming SIP channel closed".into()))
-        .context(SipUnavailable)
+    anyhow::anyhow!(
+        failure
+            .get()
+            .cloned()
+            .unwrap_or_else(|| "incoming SIP channel closed".into())
+    )
+    .context(SipUnavailable)
 }
 
 fn retryable_status(code: u16) -> bool {
@@ -963,7 +1001,9 @@ fn registration_error(error: rsipstack::Error) -> anyhow::Error {
     use rsipstack::Error;
 
     match error {
-        Error::DialogError(reason, _, _) if reason == "registration transaction is already terminated" => {
+        Error::DialogError(reason, _, _)
+            if reason == "registration transaction is already terminated" =>
+        {
             anyhow::anyhow!("SIP REGISTER ended before a final response").context(SipUnavailable)
         }
         Error::DialogError(_, _, status) => {
@@ -975,8 +1015,11 @@ fn registration_error(error: rsipstack::Error) -> anyhow::Error {
                 error
             }
         }
-        Error::TransportLayerError(..) | Error::IoError(_) | Error::EndpointError(_)
-        | Error::DnsResolutionError(_) | Error::TransactionError(..) => {
+        Error::TransportLayerError(..)
+        | Error::IoError(_)
+        | Error::EndpointError(_)
+        | Error::DnsResolutionError(_)
+        | Error::TransactionError(..) => {
             anyhow::anyhow!("SIP REGISTER transport or transaction failed").context(SipUnavailable)
         }
         _ => anyhow::anyhow!("SIP REGISTER could not process the response"),
@@ -1048,7 +1091,9 @@ fn wss_handshake_error(error: WebSocketError) -> anyhow::Error {
         WebSocketError::Http(response) => retryable_status(response.status().as_u16()),
         WebSocketError::Io(error) => retryable_io(error),
         WebSocketError::ConnectionClosed
-        | WebSocketError::Protocol(ProtocolError::HandshakeIncomplete | ProtocolError::ResetWithoutClosingHandshake) => true,
+        | WebSocketError::Protocol(
+            ProtocolError::HandshakeIncomplete | ProtocolError::ResetWithoutClosingHandshake,
+        ) => true,
         _ => false,
     };
     let error = anyhow::anyhow!("WSS handshake failed: {}", wss_error_kind(error));
@@ -1061,16 +1106,27 @@ fn wss_handshake_error(error: WebSocketError) -> anyhow::Error {
 
 fn retryable_io(error: &io::Error) -> bool {
     // Rustls reports certificate verification and invalid TLS data as InvalidData.
-    !matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
-        | io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported)
+    !matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::Unsupported
+    )
 }
 
 fn wss_error_kind(error: WebSocketError) -> String {
     match error {
-        WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed => "connection closed".into(),
+        WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed => {
+            "connection closed".into()
+        }
         WebSocketError::Io(error) => format!("I/O error ({:?})", error.kind()),
-        WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "connection reset without a close frame".into(),
-        WebSocketError::Protocol(ProtocolError::HandshakeIncomplete) => "peer ended the WebSocket handshake".into(),
+        WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            "connection reset without a close frame".into()
+        }
+        WebSocketError::Protocol(ProtocolError::HandshakeIncomplete) => {
+            "peer ended the WebSocket handshake".into()
+        }
         WebSocketError::Protocol(_) => "WebSocket protocol error".into(),
         WebSocketError::Http(response) => format!("HTTP status {}", response.status().as_u16()),
         WebSocketError::Tls(_) => "TLS negotiation failed".into(),
@@ -1185,9 +1241,12 @@ async fn serve_wss(
                 Message::Text("\r\n".into())
             }
         };
-        timeout(SIP_TIMEOUT, socket.send(write)).await
+        timeout(SIP_TIMEOUT, socket.send(write))
+            .await
             .context("SIP WebSocket write timed out")?
-            .map_err(|error| anyhow::anyhow!("SIP WebSocket write failed: {}", wss_error_kind(error)))?;
+            .map_err(|error| {
+                anyhow::anyhow!("SIP WebSocket write failed: {}", wss_error_kind(error))
+            })?;
     };
     let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
     result

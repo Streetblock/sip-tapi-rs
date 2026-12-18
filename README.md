@@ -15,7 +15,7 @@ Cobra or another TAPI application
        microphone and speakers
 ```
 
-The client handles one active call. You can dial, answer and hang up from the console or the TAPI application. For incoming calls, the provider passes along caller ID when the SIP server supplies it. The TAPI application decides how to match that number to a contact. The SIP and media code originated in [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
+The console handles two calls on one registered account. The Windows TAPI provider supports dialing, answering and hanging up one call at a time. For incoming calls, the provider passes along caller ID when the SIP server supplies it. The TAPI application decides how to match that number to a contact. The SIP and media code originated in [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
 
 ## Configure a SIP account
 
@@ -51,7 +51,28 @@ SIP_PASSWORD="$sip_password" cargo run --locked --features headset --bin sip-tap
 unset sip_password
 ```
 
-Select your headset as the default input and output device before calling. The console accepts `dial NUMBER`, `answer`, `hangup` and `quit`. Dial strings use three to twenty digits with an optional leading `+`. Once connected, type `dtmf 123#` or a bare `#` and press Enter to send DTMF. Supported digits are `0`–`9`, `*` and `#`. The peer must negotiate RTP `telephone-event` at a clock rate supported by the selected voice codec.
+### Two calls in the console
+
+Select your headset as the default input and output device before calling. Use `dial NUMBER` with three to twenty digits and an optional leading `+`. Use `quit` to end all calls and unregister.
+
+| Command | Action |
+| --- | --- |
+| `calls` | List call IDs, states and numbers. |
+| `answer [ID]` | Answer a ringing call, placing any connected call on hold first. |
+| `hold [ID]` | Hold the connected call and suspend its microphone, playback and DTMF. |
+| `resume [ID]` | Retrieve a held call when no other call is connected. |
+| `swap [ID]` | Switch to the held call. The ID selects the destination. |
+| `hangup [ID]` | End a specific call or decline an offer. Defaults to the active call. |
+
+Brackets mark optional IDs. If more than one call matches, supply the ID from `calls`. A waiting call appears as `Offering` with a terminal bell. A third incoming call receives SIP 486.
+
+**Try a consultation.** Call a test extension. Once it is `Connected`, dial a second extension. The first call changes to `Held` before the second starts. After the second party answers, use `swap` to alternate. After `hangup`, use `resume` to retrieve the remaining call. If consultation setup fails, the client tries to restore the automatically held call. A call placed on hold manually stays held.
+
+Both SIP profiles require a PBX or provider that supports two calls and direction changes via SIP re-INVITE. The client offers `inactive` to hold and `sendrecv` to resume. The transport, keys and codec must remain unchanged. The microphone only switches after confirmation. The Windows background launcher retains single-call behavior until the TAPI provider supports call waiting.
+
+Once connected, type `dtmf 123#` or a bare `#` and press Enter to send DTMF. Supported digits are `0`–`9`, `*` and `#`. The peer must negotiate RTP `telephone-event` at a clock rate supported by the selected voice codec.
+
+### Guest call
 
 For a WSS service that accepts guest calls, use `--guest SIP_URI`. The client makes one call and exits after it ends.
 
@@ -147,7 +168,7 @@ The TAPI pilot uses one Windows installation and one trusted user. Its local nam
 cargo test --locked --features headset,classic-sip
 ```
 
-The loopbacks run a local SIP/WSS server and a local SIP/TLS registrar with temporary certificates and synthetic audio. They exercise G.722, PCMA and DTMF. They can run without a provider account or a headset.
+The loopbacks run a local SIP/WSS server and a local SIP/TLS registrar with temporary certificates and synthetic audio. They exercise G.722, PCMA, DTMF, call waiting, audio isolation, swapping, failed consultations and single-call busy handling. They can run without a provider account or a headset.
 
 ## License
 

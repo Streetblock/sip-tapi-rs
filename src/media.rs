@@ -44,9 +44,12 @@ use crate::config::{AudioCodec, IceServerConfig};
 
 mod classic;
 mod dtmf;
+mod hold;
 
 use classic::{ClassicConnection, ClassicMedia};
 use dtmf::DtmfReceiver;
+use hold::HoldControl;
+pub use hold::MediaHold;
 
 pub const PHONE_RATE: usize = 8_000;
 
@@ -155,6 +158,7 @@ struct MediaStates {
 
 #[derive(Clone)]
 struct MediaSink {
+    hold: MediaHold,
     pcm: mpsc::Sender<Vec<i16>>,
     subscribers: broadcast::WeakSender<Arc<[i16]>>,
     dtmf: broadcast::WeakSender<char>,
@@ -182,7 +186,8 @@ pub struct MediaPlayer {
     observers: RtpObservers,
     stop: CancellationToken,
     clock: Arc<Mutex<RtpClock>>,
-    dtmf: mpsc::Sender<Vec<u8>>,
+    hold: HoldControl,
+    dtmf: mpsc::Sender<QueuedDigits>,
     lead_in_frames: usize,
 }
 
@@ -190,7 +195,7 @@ struct RtpClock {
     epoch: Instant,
     next_send_at: Instant,
     sequence: u16,
-    dtmf: mpsc::Receiver<Vec<u8>>,
+    dtmf: mpsc::Receiver<QueuedDigits>,
     // Keep the predictor with the RTP stream even when an IVR prompt is interrupted.
     g722_encoder: Option<(u32, Box<dyn Encoder>)>,
 }
@@ -230,6 +235,13 @@ enum RtpWriter {
 struct DtmfBinding {
     payload_type: u8,
     events: u16,
+}
+
+// A digit can be queued before the sender starts, while an earlier prompt
+// owns the clock or between two driver ticks. Never replay it across a hold.
+struct QueuedDigits {
+    hold: MediaHold,
+    codes: Vec<u8>,
 }
 
 struct DtmfEvent {
@@ -434,7 +446,9 @@ impl Media {
         let (sender, pcm) = mpsc::channel(250);
         let (pcm_broadcast, _) = broadcast::channel(PCM_RECEIVE_QUEUE);
         let (dtmf_broadcast, remote_dtmf) = broadcast::channel(DTMF_RECEIVE_QUEUE);
+        let hold = HoldControl::new();
         let receive = MediaSink {
+            hold: hold.subscribe(),
             pcm: sender,
             subscribers: pcm_broadcast.downgrade(),
             dtmf: dtmf_broadcast.downgrade(),
@@ -451,6 +465,7 @@ impl Media {
         Self {
             transport,
             player: MediaPlayer {
+                hold,
                 track,
                 observers,
                 stop: stop.clone(),
@@ -484,6 +499,23 @@ impl Media {
 
     pub fn player(&self) -> MediaPlayer {
         self.player.clone()
+    }
+
+    /// Observe the aggregate local and peer hold state for device routing.
+    pub fn subscribe_hold(&self) -> MediaHold {
+        self.player.hold.subscribe()
+    }
+
+    pub(crate) fn remote_hold(&self) -> watch::Sender<bool> {
+        self.player.hold.remote.clone()
+    }
+
+    pub(crate) fn set_local_held(&self, held: bool) {
+        self.player.hold.local.send_if_modified(|current| {
+            let changed = *current != held;
+            *current = held;
+            changed
+        });
     }
 
     pub fn observe_rtp(&self, observer: Arc<dyn RtpObserver>) {
@@ -521,7 +553,9 @@ impl Media {
     /// Open PCM ports on a connected call and return their send driver alongside them.
     /// Poll the driver for the lifetime of the call. It supplies silence when the input
     /// is idle, including after the last input sender is dropped. Use the input port
-    /// for all playback while this driver owns the call's sender.
+    /// for all playback while this driver owns the call's sender. On hold the
+    /// driver keeps ticking, discarding input and suppressing voice and keypad
+    /// packets. Input pending at the first tick after a resume is discarded.
     pub fn open_pcm(&self) -> Result<(PcmIo, impl Future<Output = Result<()>> + use<>)> {
         ensure!(!self.stop.is_cancelled(), "the media connection is closed");
         let player = self.player();
@@ -537,8 +571,9 @@ impl Media {
             input,
             output: self.subscribe_pcm(),
         };
+        let hold = self.subscribe_hold();
         let driver = async move {
-            let frames = realtime_frames(pcm, sample_rate as usize / 50);
+            let frames = realtime_frames(pcm, sample_rate as usize / 50, hold);
             tokio::select! {
                 biased;
                 () = player.stop.cancelled() => Ok(()),
@@ -1420,10 +1455,20 @@ impl AudioBinding {
 fn realtime_frames(
     mut pcm: mpsc::Receiver<Vec<i16>>,
     frame_samples: usize,
+    mut hold: MediaHold,
 ) -> impl Stream<Item = [i16; MAX_FRAME_SAMPLES]> {
     let mut pending = Vec::new().into_iter();
     stream::iter(std::iter::from_fn(move || {
         let mut frame = [0; MAX_FRAME_SAMPLES];
+        if hold.discard_buffered() {
+            pending = Vec::new().into_iter();
+            // The input can contain more than a frame per chunk. Drop whole
+            // chunks, bounded by the queue capacity even with a busy producer.
+            for _ in 0..pcm.len() {
+                let _ = pcm.try_recv();
+            }
+            return Some(frame);
+        }
         let mut filled = 0;
         // Bound the work per tick even if a producer fills the queue with empty chunks.
         for _ in 0..=PCM_INPUT_QUEUE {
@@ -1454,6 +1499,7 @@ impl MediaPlayer {
         self
     }
 
+    /// Play a finite clip. Holding the call interrupts playback with an error.
     pub async fn play(&self, pcm: &[i16]) -> Result<()> {
         if pcm.is_empty() {
             return Ok(());
@@ -1463,6 +1509,8 @@ impl MediaPlayer {
             .await
     }
 
+    /// Play a source until closed. Holding the call interrupts this source and
+    /// drops its buffered audio. Use `Media::open_pcm` for a persistent port.
     pub async fn play_stream(&self, pcm: mpsc::Receiver<Vec<i16>>) -> Result<()> {
         self.play_stream_with_start(pcm, |_| {}).await
     }
@@ -1470,6 +1518,8 @@ impl MediaPlayer {
     /// Queue a complete DTMF sequence for the active audio stream.
     pub fn queue_dtmf(&self, sequence: &str) -> Result<()> {
         ensure!(!self.stop.is_cancelled(), "the media connection is closed");
+        let mut hold = self.hold.subscribe();
+        ensure!(!hold.is_held(), "cannot send DTMF while on hold");
         ensure!(
             (1..=32).contains(&sequence.len()),
             "DTMF needs 1 to 32 digits"
@@ -1494,11 +1544,12 @@ impl MediaPlayer {
             })
             .collect::<Result<Vec<_>>>()?;
         self.dtmf
-            .try_send(codes)
+            .try_send(QueuedDigits { hold, codes })
             .context("the DTMF queue is unavailable")
     }
 
-    /// Report the number of lead-in frames just before queuing the first source frame.
+    /// Like `play_stream`, reporting the number of lead-in frames immediately
+    /// before queuing the first source frame.
     pub async fn play_stream_with_start(
         &self,
         pcm: mpsc::Receiver<Vec<i16>>,
@@ -1531,12 +1582,20 @@ impl MediaPlayer {
         S: Stream,
         S::Item: AsRef<[i16]>,
     {
-        let mut clock = tokio::select! {
+        // Finite playback and push streams may have unbounded prebuffered
+        // samples. Interrupt them on hold. The live open_pcm driver has its
+        // own bounded queues and stays attached for the lifetime of the call.
+        let mut hold = self.hold.subscribe();
+        ensure!(!hold.is_held(), "cannot start playback while on hold");
+        tokio::select! {
             biased;
             () = self.stop.cancelled() => bail!("the media connection is closed"),
-            clock = self.clock.lock() => clock,
-        };
-        self.send_frames(&mut clock, frames, on_first_audio).await
+            _ = hold.changed() => bail!("playback interrupted by hold"),
+            result = async {
+                let mut clock = self.clock.lock().await;
+                self.send_frames(&mut clock, frames, on_first_audio).await
+            } => result,
+        }
     }
 
     async fn send_frames<S>(
@@ -1589,12 +1648,27 @@ impl MediaPlayer {
         let mut dtmf_sequence = Vec::new().into_iter();
         let mut dtmf_event = None;
         let mut dtmf_gap = false;
+        let mut hold = self.hold.subscribe();
         let mut send = async |frame: &[i16], scheduled_at: Instant| -> Result<Instant> {
+            if hold.discard_buffered() {
+                // A silence period advances media time, not the RTP packet
+                // sequence. Mark the first speech packet after the gap.
+                marker = true;
+                dtmf_event = None;
+                dtmf_gap = false;
+                dtmf_sequence = Vec::new().into_iter();
+                timestamp = timestamp.wrapping_add(rtp_ticks);
+                clock.next_send_at =
+                    (scheduled_at + FRAME_DURATION).max(Instant::now() + MIN_FRAME_SPACING);
+                return Ok(clock.next_send_at);
+            }
             if dtmf_event.is_none() && !dtmf_gap {
-                if dtmf_sequence.len() == 0
-                    && let Ok(sequence) = clock.dtmf.try_recv()
+                while dtmf_sequence.len() == 0
+                    && let Ok(mut sequence) = clock.dtmf.try_recv()
                 {
-                    dtmf_sequence = sequence.into_iter();
+                    if !sequence.hold.discard_buffered() {
+                        dtmf_sequence = sequence.codes.into_iter();
+                    }
                 }
                 dtmf_event = dtmf_sequence.next().map(|code| DtmfEvent {
                     code,
@@ -1851,7 +1925,7 @@ impl RtpSource {
 async fn receive_pcm(
     source: RtpSource,
     stop: CancellationToken,
-    sink: MediaSink,
+    mut sink: MediaSink,
     negotiation: AudioNegotiation,
     dtmf_binding: Option<DtmfBinding>,
 ) {
@@ -1883,6 +1957,16 @@ async fn receive_pcm(
         let Ok(packet) = packet else {
             return;
         };
+        if sink.hold.is_held() {
+            // Keep consuming SRTP, including duplicate event end packets.
+            // Remember held digits so a retransmission cannot surface later.
+            if let Some(binding) = dtmf_binding
+                && binding.payload_type == packet.header.payload_type
+            {
+                dtmf.receive(&packet, binding.events).for_each(drop);
+            }
+            continue;
+        }
         for observer in sink
             .observers
             .read()
@@ -1922,41 +2006,115 @@ async fn receive_pcm(
 mod tests {
     use super::*;
 
+    type TestPackets = mpsc::UnboundedReceiver<(Header, tokio::sync::oneshot::Sender<()>)>;
+
+    fn test_player() -> (MediaPlayer, TestPackets) {
+        let (send_packet, packets) = mpsc::unbounded_channel();
+        let voice = AudioPayload {
+            codec: AudioCodec::Pcma,
+            payload_type: AudioCodec::Pcma.payload_type(),
+        };
+        let track = Arc::new(AudioTrack {
+            negotiation: RwLock::new(Some(AudioNegotiation {
+                primary: voice,
+                receive: vec![voice],
+            })),
+            binding: RwLock::new(Some(Arc::new(AudioBinding {
+                writer: RtpWriter::Test(send_packet),
+                voice,
+                dtmf: Some(DtmfBinding {
+                    payload_type: DTMF_8KHZ_PT,
+                    events: u16::MAX,
+                }),
+            }))),
+        });
+        let (dtmf, digits) = mpsc::channel(1);
+        let epoch = Instant::now();
+        let player = MediaPlayer {
+            hold: HoldControl::new(),
+            track,
+            observers: RtpObservers::default(),
+            stop: CancellationToken::new(),
+            clock: Arc::new(Mutex::new(RtpClock {
+                epoch,
+                next_send_at: epoch,
+                sequence: u16::MAX,
+                dtmf: digits,
+                g722_encoder: None,
+            })),
+            dtmf,
+            lead_in_frames: 0,
+        };
+        (player, packets)
+    }
+
+    #[tokio::test]
+    async fn hold_discards_partial_chunks_and_queued_microphone_frames() -> Result<()> {
+        let control = HoldControl::new();
+        let (input, pcm) = mpsc::channel(PCM_INPUT_QUEUE);
+        let mut frames = realtime_frames(pcm, 160, control.subscribe());
+        input.send(vec![100; 960]).await?;
+        assert_eq!(frames.next().await.unwrap()[0], 100);
+        control.local.send_replace(true);
+        input.send(vec![200; 960]).await?;
+        // Simulate a quick hold and resume between two 20 ms ticks.
+        control.local.send_replace(false);
+        assert_eq!(frames.next().await.unwrap(), [0; MAX_FRAME_SAMPLES]);
+        input.send(vec![300; 160]).await?;
+        assert_eq!(&frames.next().await.unwrap()[..160], &[300; 160]);
+        assert_eq!(frames.next().await.unwrap(), [0; MAX_FRAME_SAMPLES]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hold_interrupts_prebuffered_streams_and_releases_the_sender() -> Result<()> {
+        let (player, _packets) = test_player();
+        let (input, pcm) = mpsc::channel(1);
+        input.send(vec![1_000; 40]).await?;
+        let mut prompt = std::pin::pin!(player.play_stream(pcm));
+        assert!(prompt.as_mut().now_or_never().is_none());
+        player.hold.local.send_replace(true);
+        assert!(prompt.await.is_err());
+        assert!(input.is_closed());
+        assert!(player.clock.try_lock().is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hold_cancels_running_and_queued_digits_without_resetting_rtp() -> Result<()> {
+        let (player, mut packets) = test_player();
+        player.queue_dtmf("12")?;
+        let drive = async {
+            let mut clock = player.clock.lock().await;
+            let frames = stream::repeat([0_i16; PHONE_RATE / 50]);
+            player.send_frames(&mut clock, frames, |_| {}).await
+        };
+        let check = async {
+            let (first, complete) = packets.recv().await.context("missing first digit")?;
+            assert_eq!(first.payload_type, DTMF_8KHZ_PT);
+            player.queue_dtmf("34")?;
+            player.hold.remote.send_replace(true);
+            assert!(player.queue_dtmf("5").is_err());
+            complete.send(()).unwrap();
+            assert!(timeout(FRAME_DURATION * 3, packets.recv()).await.is_err());
+            player.hold.remote.send_replace(false);
+            let (next, _complete) = packets.recv().await.context("missing resumed voice")?;
+            assert_eq!(next.payload_type, AudioCodec::Pcma.payload_type());
+            assert_eq!(next.sequence_number, first.sequence_number.wrapping_add(1));
+            assert!(next.marker);
+            assert!(next.timestamp.wrapping_sub(first.timestamp) >= 2 * 160);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result = drive => bail!("RTP driver ended while held: {result:?}"),
+            result = timeout(Duration::from_secs(2), check) => result?,
+        }
+    }
+
     #[tokio::test]
     async fn resumed_playback_uses_a_fresh_rtp_slot_after_a_cancelled_write() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(2), async {
-            let (send_packet, mut packets) = mpsc::unbounded_channel();
-            let voice = AudioPayload {
-                codec: AudioCodec::Pcma,
-                payload_type: AudioCodec::Pcma.payload_type(),
-            };
-            let track = Arc::new(AudioTrack {
-                negotiation: RwLock::new(Some(AudioNegotiation {
-                    primary: voice,
-                    receive: vec![voice],
-                })),
-                binding: RwLock::new(Some(Arc::new(AudioBinding {
-                    writer: RtpWriter::Test(send_packet),
-                    voice,
-                    dtmf: None,
-                }))),
-            });
-            let (dtmf, digits) = mpsc::channel(1);
-            let epoch = Instant::now();
-            let player = MediaPlayer {
-                track,
-                observers: RtpObservers::default(),
-                stop: CancellationToken::new(),
-                clock: Arc::new(Mutex::new(RtpClock {
-                    epoch,
-                    next_send_at: epoch,
-                    sequence: u16::MAX,
-                    dtmf: digits,
-                    g722_encoder: None,
-                })),
-                dtmf,
-                lead_in_frames: 0,
-            };
+            let (player, mut packets) = test_player();
             let frame = [2_000; PHONE_RATE / 50];
             let mut interrupted = Box::pin(player.play(&frame));
             let (first, complete_first) = tokio::select! {
@@ -1976,7 +2134,7 @@ mod tests {
             assert_eq!(next.sequence_number, first.sequence_number.wrapping_add(1));
             let elapsed_ticks = next.timestamp.wrapping_sub(first.timestamp);
             assert!(
-                (voice.codec.rtp_rate() / 50..u32::MAX / 2).contains(&elapsed_ticks),
+                (AudioCodec::Pcma.rtp_rate() / 50..u32::MAX / 2).contains(&elapsed_ticks),
                 "the resumed packet reused the previous RTP time slot"
             );
             Ok(())

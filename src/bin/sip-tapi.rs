@@ -1,12 +1,12 @@
 use std::future::Future;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use sip_tapi_rs::call_service::{
-    CallService, Command, Event, LocalCommand, Notification, valid_number,
+    CallService, Command, Event, LocalCommand, Notification, State, valid_number,
 };
 use sip_tapi_rs::config::Config;
 use sip_tapi_rs::cti;
@@ -91,10 +91,16 @@ async fn run() -> Result<()> {
         return Err(error);
     }
 
-    println!("SIP registered. Commands: dial NUMBER, answer, hangup, quit, dtmf DIGITS");
-    console_service(addressed, events)
-        .run(client, &config, start_headset, report)
-        .await
+    let mut service = console_service(addressed, events);
+    // The Windows background launcher has no interactive console. Until the
+    // TSP supports multiple calls, keep returning Busy Here on that path.
+    if cfg!(windows) && !io::stdin().is_terminal() {
+        service = service.single_call();
+        println!("SIP registered. Single-call TAPI mode.");
+    } else {
+        println!("SIP registered. {COMMANDS}");
+    }
+    service.run(client, &config, start_headset, report).await
 }
 
 fn console_service(
@@ -121,49 +127,93 @@ fn start_headset(media: &mut Media) -> Result<impl Future<Output = Result<()>> +
         },
         transmit,
     ) = media.open_pcm()?;
-    let mut headset = Headset::open_at(sample_rate)?;
-    let mut microphone = headset
-        .take_microphone()
-        .context("missing microphone stream")?;
-    let speaker = headset.speaker();
+    let mut hold = media.subscribe_hold();
+    let mut initial = if hold.is_held() {
+        None
+    } else {
+        Some(Headset::open_at(sample_rate)?)
+    };
     println!("Audio codec {codec:?}, PCM {sample_rate} Hz mono");
 
     Ok(async move {
-        let _headset = headset;
         let mut transmit = std::pin::pin!(transmit);
         loop {
-            tokio::select! {
-                result = &mut transmit => return result,
-                frame = microphone.recv() => {
-                    let frame = frame.context("microphone stream ended")?;
-                    if matches!(input.try_send(frame), Err(mpsc::error::TrySendError::Closed(_))) {
-                        bail!("outgoing audio stream ended");
-                    }
+            if hold.is_held() {
+                initial.take();
+                tokio::select! {
+                    result = &mut transmit => return result,
+                    changed = hold.changed() => changed?,
                 }
-                frame = output.recv() => match frame {
-                    Ok(frame) => {
-                        if matches!(speaker.try_send(frame.to_vec()), Err(mpsc::error::TrySendError::Closed(_))) {
-                            bail!("speaker stream ended");
+                continue;
+            }
+
+            // Never reopen with the previous call's capture/playback buffers.
+            let mut headset = match initial.take() {
+                Some(headset) => headset,
+                None => Headset::open_at(sample_rate)?,
+            };
+            let mut microphone = headset
+                .take_microphone()
+                .context("missing microphone stream")?;
+            let speaker = headset.speaker();
+            output = output.resubscribe();
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = hold.changed() => {
+                        changed?;
+                        break;
+                    }
+                    result = &mut transmit => return result,
+                    frame = microphone.recv() => {
+                        let frame = frame.context("microphone stream ended")?;
+                        if matches!(input.try_send(frame), Err(mpsc::error::TrySendError::Closed(_))) {
+                            bail!("outgoing audio stream ended");
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    frame = output.recv() => match frame {
+                        Ok(frame) => {
+                            if matches!(speaker.try_send(frame.to_vec()), Err(mpsc::error::TrySendError::Closed(_))) {
+                                bail!("speaker stream ended");
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    }
                 }
             }
         }
     })
 }
 
+fn print_call(Event { id, state, number }: Event) {
+    let number = if number.is_empty() {
+        "unknown"
+    } else {
+        &number
+    };
+    println!("{id} {state:?} {number}");
+}
+
 fn report(notification: Notification) {
     match notification {
         Notification::GuestReady => println!("Guest SIP call. Commands: hangup, quit, dtmf DIGITS"),
-        Notification::State(Event { id, state, number }) => {
-            let number = if number.is_empty() {
-                "unknown"
-            } else {
-                &number
-            };
-            println!("{id} {state:?} {number}");
+        Notification::State(event) => {
+            if event.state == State::Offering && io::stdout().is_terminal() {
+                println!(
+                    "\x07Incoming call. Use answer {} or hangup {}.",
+                    event.id, event.id
+                );
+            }
+            print_call(event);
+        }
+        Notification::Calls(calls) => {
+            if calls.is_empty() {
+                println!("No calls.");
+            }
+            for event in calls {
+                print_call(event);
+            }
         }
         Notification::IncomingOfferEnded {
             id,
@@ -191,6 +241,8 @@ fn read_console() -> mpsc::Receiver<LocalCommand> {
     receiver
 }
 
+const COMMANDS: &str = "Commands: calls, dial NUMBER, answer [ID], hold [ID], resume [ID], swap [HELD_ID], hangup [ID], dtmf DIGITS, quit";
+
 fn parse_console(line: &str) -> Option<LocalCommand> {
     let mut fields = line.split_whitespace();
     match (fields.next(), fields.next(), fields.next()) {
@@ -200,12 +252,30 @@ fn parse_console(line: &str) -> Option<LocalCommand> {
         (Some("answer"), None, None) => Some(LocalCommand::Answer),
         (Some("hangup"), None, None) => Some(LocalCommand::Hangup),
         (Some("quit"), None, None) => Some(LocalCommand::Quit),
+        (Some("calls"), None, None) => Some(LocalCommand::Calls),
+        (Some("hold"), None, None) => Some(LocalCommand::Hold),
+        (Some("resume"), None, None) => Some(LocalCommand::Resume),
+        (Some("swap"), None, None) => Some(LocalCommand::Swap),
+        (Some(verb @ ("answer" | "hangup" | "hold" | "resume" | "swap")), Some(value), None) => {
+            let Ok(id @ 1..) = value.parse::<u32>() else {
+                eprintln!("Use a numeric ID from 'calls'.");
+                return None;
+            };
+            Some(LocalCommand::Addressed(match verb {
+                "answer" => Command::Answer { id },
+                "hangup" => Command::Drop { id },
+                "hold" => Command::Hold { id },
+                "resume" => Command::Resume { id },
+                "swap" => Command::Swap { id },
+                _ => unreachable!(),
+            }))
+        }
         (Some("dtmf"), Some(digits), None) | (Some(digits), None, None) if valid_dtmf(digits) => {
             Some(LocalCommand::Dtmf(digits.to_owned()))
         }
         (None, _, _) => None,
         _ => {
-            eprintln!("Use dial NUMBER, answer, hangup, quit, or dtmf DIGITS.");
+            eprintln!("{COMMANDS}");
             None
         }
     }
@@ -216,4 +286,41 @@ fn valid_dtmf(digits: &str) -> bool {
         && digits
             .bytes()
             .all(|digit| matches!(digit, b'0'..=b'9' | b'*' | b'#'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_targets_calls_without_confusing_dtmf_and_ids() {
+        assert_eq!(parse_console("calls"), Some(LocalCommand::Calls));
+        assert_eq!(parse_console("swap"), Some(LocalCommand::Swap));
+        assert_eq!(
+            parse_console("hold 7"),
+            Some(LocalCommand::Addressed(Command::Hold { id: 7 }))
+        );
+        assert_eq!(
+            parse_console("resume 7"),
+            Some(LocalCommand::Addressed(Command::Resume { id: 7 }))
+        );
+        assert_eq!(
+            parse_console("answer 2147483649"),
+            Some(LocalCommand::Addressed(Command::Answer { id: 2147483649 }))
+        );
+        assert_eq!(
+            parse_console("hangup 23"),
+            Some(LocalCommand::Addressed(Command::Drop { id: 23 }))
+        );
+        assert_eq!(parse_console("23"), Some(LocalCommand::Dtmf("23".into())));
+        for invalid in [
+            "hold 0",
+            "answer -1",
+            "swap 4294967296",
+            "hangup 2 3",
+            "calls 1",
+        ] {
+            assert_eq!(parse_console(invalid), None);
+        }
+    }
 }

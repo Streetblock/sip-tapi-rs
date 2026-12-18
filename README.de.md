@@ -16,7 +16,7 @@ sip-tapi ───── SIP/WSS ───── SIP-Server
     └── Standardmikrofon und Standardlautsprecher
 ```
 
-Wählen, Klingeln, Annehmen und Auflegen sind für eine Leitung mit einem aktiven Gespräch vorgesehen. Bei einem eingehenden Ruf liefert der Provider die Rufnummer an die TAPI-Anwendung, sofern der SIP-Server sie übermittelt. Die Anwendung entscheidet, ob sie dazu einen Kontakt öffnet. Der Client nimmt Gespräche manuell an und zeichnet keine Audiodaten auf. Die SIP- und Medienimplementierung stammt aus [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
+Mit einem registrierten Konto verwaltet die Konsole zwei Gespräche auf einer Leitung. Der Windows-TAPI-Provider unterstützt weiterhin ein Gespräch mit Wählen, Klingeln, Annehmen und Auflegen. Bei einem eingehenden Ruf liefert der Provider die Rufnummer an die TAPI-Anwendung, sofern der SIP-Server sie übermittelt. Die Anwendung entscheidet, ob sie dazu einen Kontakt öffnet. Der Client nimmt Gespräche manuell an und zeichnet keine Audiodaten auf. Die SIP- und Medienimplementierung stammt aus [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
 
 ## SIP-Konto konfigurieren
 
@@ -49,9 +49,28 @@ SIP_PASSWORD="$sip_password" cargo run --locked --features headset --bin sip-tap
 unset sip_password
 ```
 
-Die Konsole akzeptiert `dial NUMMER`, `answer`, `hangup` und `quit`. Rufnummern können aus drei bis zwanzig Ziffern mit einem optionalen führenden Plus bestehen. Das Headset muss vor dem Gespräch als Standardgerät für Ein- und Ausgabe ausgewählt sein.
+### Zwei Gespräche in der Konsole
+
+Wähle das Headset vor dem ersten Gespräch als Standardgerät für Ein- und Ausgabe aus. Wähle mit `dial NUMMER` eine Rufnummer mit drei bis zwanzig Ziffern und optionalem führendem Plus. Mit `quit` beendest du alle Gespräche und meldest den Client ab.
+
+| Befehl | Wirkung |
+| --- | --- |
+| `calls` | Gesprächs-ID, Zustand und Rufnummer für beide Gespräche anzeigen. |
+| `answer [ID]` | Einen klingelnden Anruf annehmen. Bei einem zweiten Anruf hält der Client zuerst das laufende Gespräch. |
+| `hold [ID]` | Das verbundene Gespräch halten. Mikrofon, Wiedergabe und Tastentöne für dieses Gespräch pausieren. |
+| `resume [ID]` | Ein gehaltenes Gespräch zurückholen, wenn das Headset frei ist. |
+| `swap [ID]` | Zum gehaltenen Gespräch wechseln. Die ID bezeichnet das Ziel. |
+| `hangup [ID]` | Das ausgewählte Gespräch beenden oder einen klingelnden Anruf ablehnen. Ohne ID hat das aktive Gespräch Vorrang. |
+
+Die eckigen Klammern kennzeichnen optionale IDs. Ist die Auswahl mehrdeutig, gib die ID aus `calls` an. Ein zweiter Anruf erscheint als `Offering` mit einem Signal im Terminal. Ein dritter Anruf erhält SIP 486. Ein wartender Anrufer hört das laufende Gespräch nicht.
+
+**Rückfrage ausprobieren.** Rufe eine Testnebenstelle an. Sobald `Connected` erscheint, wähle mit `dial` eine zweite Nebenstelle. Das erste Gespräch wechselt zu `Held`. Wechsle nach der Annahme mit `swap` zwischen beiden. Nach `hangup` bleibt das andere Gespräch gehalten, bis du `resume` eingibst. Scheitert der Aufbau der Rückfrage, versucht der Client das automatisch gehaltene Gespräch wiederherzustellen. Ein zuvor manuell gehaltenes Gespräch bleibt gehalten.
+
+Für beide SIP-Profile muss die Anlage zwei parallele Gespräche zulassen und das Halten per SIP-Re-INVITE unterstützen. Der Client handelt die Medienrichtung neu aus (`inactive` zum Halten, `sendrecv` zum Fortsetzen). Transport, Schlüssel und Codec müssen dabei erhalten bleiben. Das Mikrofon wechselt erst nach bestätigtem Halten. Der Windows-Hintergrundstarter bleibt bis zur Erweiterung des TAPI-Providers im Ein-Gespräch-Modus.
 
 Während eines verbundenen Gesprächs kannst du `0` bis `9`, `*` und `#` als DTMF senden. Gib zum Beispiel `#` oder `dtmf 123#` ein und drücke Enter. Die Gegenstelle muss `telephone-event` mit einem zum Sprachcodec passenden RTP-Takt aushandeln.
+
+### Gastanruf
 
 Für einen einzelnen Anruf bei einem WSS-Anbieter mit Gastzugang kann der Client direkt mit `--guest SIP_URI` gestartet werden. Beispiel für eine eigene lokale Testgegenstelle:
 
@@ -159,7 +178,7 @@ cargo test --locked --features headset
 
 Die Loopback-Tests verwenden einen lokalen SIP/WSS-Server und temporäre Zertifikate. Sie benötigen kein SIP-Konto. Die Tests für den Audiopfad arbeiten mit synthetischen Samples.
 
-Mit `cargo test --locked --features classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS und SRTP.
+Mit `cargo test --locked --features headset,classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS und SRTP. Die Tests prüfen unter anderem Anklopfen, getrennte Audiowege, Makeln, eine abgelehnte Rückfrage und das Besetztverhalten des Ein-Gespräch-Modus.
 
 ## Lizenz
 

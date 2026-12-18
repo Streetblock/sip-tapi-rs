@@ -24,6 +24,9 @@ fn decode(line: &str) -> Option<Command> {
         }
         "ANSWER" if id >= INCOMING_ID => Command::Answer { id },
         "DROP" => Command::Drop { id },
+        "HOLD" => Command::Hold { id },
+        "RESUME" => Command::Resume { id },
+        "SWAP" => Command::Swap { id },
         _ => return None,
     };
     parts.next().is_none().then_some(command)
@@ -36,6 +39,7 @@ fn encode(event: &Event) -> String {
         State::Ringback => "RINGBACK",
         State::Offering => "OFFERING",
         State::Connected => "CONNECTED",
+        State::Held => "HELD",
         State::Disconnected => "DISCONNECTED",
     };
     let number = if valid_number(&event.number) {
@@ -165,7 +169,21 @@ mod tests {
             Some(Command::Answer { id: INCOMING_ID })
         );
         assert_eq!(decode("DROP\t2"), Some(Command::Drop { id: 2 }));
+        assert_eq!(decode("HOLD\t8"), Some(Command::Hold { id: 8 }));
+        assert_eq!(decode("RESUME\t8"), Some(Command::Resume { id: 8 }));
+        assert_eq!(decode("SWAP\t8"), Some(Command::Swap { id: 8 }));
+        assert_eq!(
+            encode(&Event {
+                id: 8,
+                state: State::Held,
+                number: "123".into(),
+            }),
+            "EVENT\t8\tHELD\t123\n"
+        );
         for invalid in [
+            "HOLD\t0",
+            "RESUME\t1\t2",
+            "SWAP\t",
             "DIAL\t0\t123",
             "DIAL\t2147483648\t123",
             "DIAL\t2\t**610",

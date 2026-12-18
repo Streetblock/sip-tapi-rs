@@ -1,17 +1,27 @@
 //! Conversation lifecycle shared by the console and TAPI adapters.
+//!
+//! The controller is the sole owner of audio focus. Each dialog has an
+//! independent worker, so a ringing call or a pending re-INVITE cannot stop
+//! the other call's RTP clock, cancellation, or BYE handling.
 
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use rsipstack::sip::Uri;
 use tokio::sync::{broadcast, mpsc};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::media::{Media, MediaPlayer};
-use crate::sip::{Call, OfferedCall, SipClient};
+use crate::media::Media;
+use crate::sip::{MAX_CALLS, OfferedCall, SipClient};
+
+#[cfg(test)]
+mod tests;
+mod worker;
 
 // Keep the TAPI provider's wire ID ranges and the console's separate range.
 pub(crate) const INCOMING_ID: u32 = 1 << 31;
@@ -19,9 +29,26 @@ const FIRST_LOCAL_ID: u32 = INCOMING_ID - 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
-    Dial { id: u32, number: String },
-    Answer { id: u32 },
-    Drop { id: u32 },
+    Dial {
+        id: u32,
+        number: String,
+    },
+    Answer {
+        id: u32,
+    },
+    Drop {
+        id: u32,
+    },
+    Hold {
+        id: u32,
+    },
+    Resume {
+        id: u32,
+    },
+    /// Put the connected call on hold and retrieve the held call with this ID.
+    Swap {
+        id: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +57,7 @@ pub enum State {
     Ringback,
     Offering,
     Connected,
+    Held,
     Disconnected,
 }
 
@@ -40,19 +68,26 @@ pub struct Event {
     pub number: String,
 }
 
-/// Requests from a controller that operates on the current call.
+/// Shortcuts select the only applicable call. Address a specific call when
+/// there are multiple candidates (e.g. two simultaneous incoming offers).
+#[derive(Debug, Eq, PartialEq)]
 pub enum LocalCommand {
     Dial(String),
     Answer,
     Hangup,
+    Hold,
+    Resume,
+    Swap,
+    Calls,
+    Addressed(Command),
     Dtmf(String),
     Quit,
 }
 
-/// Status and feedback for the host application.
 pub enum Notification {
     GuestReady,
     State(Event),
+    Calls(Vec<Event>),
     IncomingOfferEnded {
         id: u32,
         elapsed: Duration,
@@ -64,7 +99,6 @@ pub enum Notification {
     },
     ControlError(anyhow::Error),
     DtmfQueued,
-    /// One completed key press received from the remote party.
     DtmfReceived {
         id: u32,
         digit: char,
@@ -72,32 +106,11 @@ pub enum Notification {
 }
 
 pub struct CallService {
-    controls: Controls,
-    events: broadcast::Sender<Event>,
-}
-
-struct Controls {
     addressed: mpsc::Receiver<Command>,
     local: mpsc::Receiver<LocalCommand>,
+    events: broadcast::Sender<Event>,
     stop: CancellationToken,
-    local_id: u32,
-}
-
-enum Input {
-    Control(Command),
-    Dtmf(String),
-}
-
-enum Action {
-    Answer,
-    EndCall,
-}
-
-struct CallEvents<'a> {
-    events: &'a broadcast::Sender<Event>,
-    notify: &'a (dyn Fn(Notification) + Sync),
-    id: u32,
-    number: &'a str,
+    single_call: bool,
 }
 
 pub fn valid_number(value: &str) -> bool {
@@ -106,8 +119,6 @@ pub fn valid_number(value: &str) -> bool {
 }
 
 impl CallService {
-    /// Create a service driven by addressed commands and current-call commands.
-    /// Use `LocalCommand::Quit` or cancel `stop` to shut it down.
     pub fn new(
         addressed: mpsc::Receiver<Command>,
         local: mpsc::Receiver<LocalCommand>,
@@ -115,41 +126,44 @@ impl CallService {
         stop: CancellationToken,
     ) -> Self {
         Self {
-            controls: Controls {
-                addressed,
-                local,
-                stop,
-                local_id: FIRST_LOCAL_ID,
-            },
+            addressed,
+            local,
             events,
+            stop,
+            single_call: false,
         }
     }
 
-    /// Serve one active call at a time and close the registered SIP client on exit.
-    /// The audio factory opens the application's media endpoints and returns an owned task.
+    /// Retain SIP 486 for controllers that cannot surface a waiting call.
+    pub fn single_call(mut self) -> Self {
+        self.single_call = true;
+        self
+    }
+
+    /// Open the application's media endpoints once per connected dialog.
+    /// The returned driver keeps running on hold, with its media gated.
     pub async fn run<F>(
-        mut self,
-        mut client: SipClient,
+        self,
+        client: SipClient,
         config: &Config,
-        mut start_audio: impl FnMut(&mut Media) -> Result<F>,
+        start_audio: impl FnMut(&mut Media) -> Result<F>,
         notify: impl Fn(Notification) + Sync,
     ) -> Result<()>
     where
         F: Future<Output = Result<()>>,
     {
         let result = self
-            .run_registered(&mut client, config, &mut start_audio, &notify)
+            .serve(&client, config, None, start_audio, &notify)
             .await;
-        let close = client.close().await;
-        result.and(close)
+        result.and(client.close().await)
     }
 
     /// Place one direct guest call without SIP registration.
     pub async fn run_guest<F>(
-        mut self,
+        self,
         config: &Config,
         destination: &str,
-        mut start_audio: impl FnMut(&mut Media) -> Result<F>,
+        start_audio: impl FnMut(&mut Media) -> Result<F>,
         notify: impl Fn(Notification) + Sync,
     ) -> Result<()>
     where
@@ -158,297 +172,503 @@ impl CallService {
         let target: Uri = destination.parse().context("invalid guest SIP URI")?;
         let label = target
             .auth
-            .as_ref()
-            .map(|auth| auth.user.as_str())
+            .map(|auth| auth.user)
             .filter(|user| !user.chars().any(char::is_control))
             .unwrap_or_default();
         let client = tokio::select! {
             biased;
-            () = self.controls.stop.cancelled() => return Ok(()),
+            () = self.stop.cancelled() => return Ok(()),
             client = SipClient::connect_guest(&config.sip) => client?,
         };
-        let call = CallEvents {
-            events: &self.events,
-            notify: &notify,
-            id: FIRST_LOCAL_ID,
-            number: label,
-        };
         notify(Notification::GuestReady);
-        let result = dial(
-            &client,
-            config,
-            destination,
-            &mut self.controls,
-            &call,
-            &mut start_audio,
-        )
-        .await;
-        call.publish(State::Disconnected);
-        let close = client.close().await;
-        result.and(close)
+        let result = self
+            .serve(
+                &client,
+                config,
+                Some((label, destination)),
+                start_audio,
+                &notify,
+            )
+            .await;
+        result.and(client.close().await)
     }
 
-    async fn run_registered<F>(
-        &mut self,
-        client: &mut SipClient,
+    async fn serve<F>(
+        mut self,
+        client: &SipClient,
         config: &Config,
-        start_audio: &mut impl FnMut(&mut Media) -> Result<F>,
+        guest: Option<(String, &str)>,
+        start_audio: impl FnMut(&mut Media) -> Result<F>,
         notify: &(dyn Fn(Notification) + Sync),
     ) -> Result<()>
     where
         F: Future<Output = Result<()>>,
     {
-        let address: Uri = config.sip.address.parse().context("invalid sip.address")?;
-        let dial_host = address.host_with_port.to_string();
-        let mut incoming_id = INCOMING_ID;
-        loop {
-            tokio::select! {
-                command = self.controls.receive(None, notify) => match command {
-                    Some(Input::Control(Command::Dial { id, number })) => {
-                        let call = CallEvents { events: &self.events, notify, id, number: &number };
-                        let result = async {
-                            ensure!(valid_number(&number), "invalid dial string");
-                            let destination = format!("sip:{number}@{dial_host}");
-                            dial(client, config, &destination, &mut self.controls, &call, start_audio).await
-                        }.await;
-                        call.finish(result);
-                    }
-                    Some(_) => {}
-                    None => return Ok(()),
-                },
-                offer = client.next_offer() => {
-                    let offer = offer?;
-                    incoming_id = incoming_id.wrapping_add(1) | INCOMING_ID;
-                    let number = offer.caller().to_owned();
-                    let number = if valid_number(&number) { number.as_str() } else { "" };
-                    let call = CallEvents { events: &self.events, notify, id: incoming_id, number };
-                    call.publish(State::Offering);
-                    call.finish(handle_offer(offer, config, &mut self.controls, &call, start_audio).await);
-                }
-            }
-        }
-    }
-}
-
-async fn dial<F: Future<Output = Result<()>>>(
-    client: &SipClient,
-    config: &Config,
-    destination: &str,
-    controls: &mut Controls,
-    events: &CallEvents<'_>,
-    start_audio: &mut impl FnMut(&mut Media) -> Result<F>,
-) -> Result<()> {
-    events.publish(State::Dialing);
-    let setup = async {
-        let media = client
-            .create_media(&config.ice_servers, config.codec_preferences()?)
-            .await?;
-        client
-            .dial_with_ringback(destination, media, || events.publish(State::Ringback))
-            .await
-    };
-    connect_and_run(setup, controls, events, start_audio).await
-}
-
-async fn handle_offer<F: Future<Output = Result<()>>>(
-    mut offer: OfferedCall,
-    config: &Config,
-    controls: &mut Controls,
-    call: &CallEvents<'_>,
-    start_audio: &mut impl FnMut(&mut Media) -> Result<F>,
-) -> Result<()> {
-    let started = Instant::now();
-    let action = tokio::select! {
-        () = offer.ended() => {
-            call.offer_ended(started.elapsed(), offer.end_reason());
-            return Ok(());
-        }
-        () = tokio::time::sleep(Duration::from_secs(45)) => {
-            call.offer_ended(started.elapsed(), "local ring timeout".into());
-            return offer.reject();
-        }
-        action = controls.for_call(call, None) => action,
-    };
-    if !matches!(action, Action::Answer) {
-        let reason = if controls.stop.is_cancelled() {
-            "local client shutdown"
+        let guest_mode = guest.is_some();
+        let dial_host = if guest_mode {
+            String::new()
         } else {
-            "local hangup requested"
+            config
+                .sip
+                .address
+                .parse::<Uri>()
+                .context("invalid sip.address")?
+                .host_with_port
+                .to_string()
         };
-        call.offer_ended(started.elapsed(), reason.into());
-        return offer.reject();
-    }
-    let setup = async move {
-        let media = offer
-            .create_media(&config.ice_servers, config.codec_preferences()?)
-            .await?;
-        offer.answer(media).await
-    };
-    connect_and_run(setup, controls, call, start_audio).await
-}
-
-async fn connect_and_run<F: Future<Output = Result<()>>>(
-    setup: impl Future<Output = Result<Call>>,
-    controls: &mut Controls,
-    events: &CallEvents<'_>,
-    start_audio: &mut impl FnMut(&mut Media) -> Result<F>,
-) -> Result<()> {
-    let mut setup = std::pin::pin!(setup);
-    let mut call = loop {
-        tokio::select! {
-            call = &mut setup => break call?,
-            action = controls.for_call(events, None) => match action {
-                Action::Answer => {}
-                Action::EndCall => return Ok(()),
+        let _reserved = (self.single_call && !guest_mode)
+            .then(|| client.restrict_to_one_call())
+            .transpose()?;
+        let mut controller = Controller {
+            calls: BTreeMap::new(),
+            transition: None,
+            events: self.events,
+            notify,
+            dial_host,
+            limit: if self.single_call || guest_mode {
+                1
+            } else {
+                MAX_CALLS
             },
-        }
-    };
-
-    let result = run_media(&mut call, controls, events, start_audio).await;
-    let hangup = call.hangup().await;
-    result.and(hangup)
-}
-
-async fn run_media<F: Future<Output = Result<()>>>(
-    call: &mut Call,
-    controls: &mut Controls,
-    events: &CallEvents<'_>,
-    start_audio: &mut impl FnMut(&mut Media) -> Result<F>,
-) -> Result<()> {
-    if call.has_ended() {
-        return Ok(());
-    }
-    let player = call.media.player();
-    let mut dtmf = call.media.take_dtmf()?;
-    let mut audio = std::pin::pin!(start_audio(&mut call.media)?);
-    events.publish(State::Connected);
-
-    loop {
-        tokio::select! {
-            () = call.ended() => return Ok(()),
-            result = &mut audio => return result,
-            digit = dtmf.recv() => match digit {
-                Ok(digit) => (events.notify)(Notification::DtmfReceived { id: events.id, digit }),
-                Err(broadcast::error::RecvError::Lagged(count)) => (events.notify)(
-                    Notification::ControlError(anyhow!("received DTMF queue lagged by {count} events"))
-                ),
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            action = controls.for_call(events, Some(&player)) => match action {
-                Action::Answer => {}
-                Action::EndCall => return Ok(()),
-            },
-        }
-    }
-}
-
-impl Controls {
-    async fn receive(
-        &mut self,
-        active: Option<u32>,
-        notify: &(dyn Fn(Notification) + Sync),
-    ) -> Option<Input> {
-        loop {
-            let request = tokio::select! {
-                biased;
-                () = self.stop.cancelled() => return None,
-                Some(command) = self.addressed.recv() => return Some(Input::Control(command)),
-                Some(request) = self.local.recv() => request,
-            };
-            match request {
-                LocalCommand::Dial(number) => {
-                    let id = self.local_id;
-                    self.local_id = if id > INCOMING_ID / 2 {
-                        id - 1
-                    } else {
-                        FIRST_LOCAL_ID
-                    };
-                    return Some(Input::Control(Command::Dial { id, number }));
-                }
-                LocalCommand::Answer => match active {
-                    Some(id) => return Some(Input::Control(Command::Answer { id })),
-                    None => notify(Notification::ControlError(anyhow!("No pending call."))),
-                },
-                LocalCommand::Hangup => match active {
-                    Some(id) => return Some(Input::Control(Command::Drop { id })),
-                    None => notify(Notification::ControlError(anyhow!("No active call."))),
-                },
-                LocalCommand::Dtmf(digits) => match active {
-                    Some(_) => return Some(Input::Dtmf(digits)),
-                    None => notify(Notification::ControlError(anyhow!(
-                        "DTMF requires a connected call."
-                    ))),
-                },
-                LocalCommand::Quit => {
-                    self.stop.cancel();
-                    return None;
-                }
-            }
-        }
-    }
-
-    async fn for_call(&mut self, call: &CallEvents<'_>, player: Option<&MediaPlayer>) -> Action {
-        loop {
-            match self.receive(Some(call.id), call.notify).await {
-                Some(Input::Control(Command::Answer { id })) if id == call.id => {
-                    return Action::Answer;
-                }
-                Some(Input::Control(Command::Drop { id })) if id == call.id => {
-                    return Action::EndCall;
-                }
-                Some(Input::Control(Command::Dial { id, number })) if id != call.id => {
-                    (call.notify)(Notification::ControlError(anyhow!(
-                        "A call is already active."
-                    )));
-                    CallEvents {
-                        id,
-                        number: &number,
-                        ..*call
-                    }
-                    .publish(State::Disconnected);
-                }
-                Some(Input::Dtmf(digits)) => {
-                    let outcome = match player {
-                        Some(player) => match player.queue_dtmf(&digits) {
-                            Ok(()) => Notification::DtmfQueued,
-                            Err(error) => Notification::ControlError(error.context("DTMF")),
-                        },
-                        None => {
-                            Notification::ControlError(anyhow!("DTMF requires a connected call."))
-                        }
-                    };
-                    (call.notify)(outcome);
-                }
-                Some(_) => {}
-                None => return Action::EndCall,
-            }
-        }
-    }
-}
-
-impl CallEvents<'_> {
-    fn offer_ended(&self, elapsed: Duration, reason: String) {
-        (self.notify)(Notification::IncomingOfferEnded {
-            id: self.id,
-            elapsed,
-            reason,
+        };
+        let mut incoming = INCOMING_ID;
+        let mut local = FIRST_LOCAL_ID;
+        let (updates, mut progress) = mpsc::unbounded_channel();
+        // Futures are polled locally: CPAL streams can be thread-affine.
+        let audio = Mutex::new(start_audio);
+        let mut workers = FuturesUnordered::new();
+        let mut launch = guest.map(|(label, uri)| {
+            controller.insert(FIRST_LOCAL_ID, label, Start::Dial(uri.to_owned()))
         });
+
+        let result = loop {
+            if let Some(job) = launch.take() {
+                workers.push(job.run(client, config, &audio, notify, &updates));
+            }
+            let request = tokio::select! {
+                () = self.stop.cancelled() => break Ok(()),
+                Some(cmd) = self.addressed.recv() => LocalCommand::Addressed(cmd),
+                Some(cmd) = self.local.recv() => cmd,
+                Some(()) = workers.next(), if !workers.is_empty() => continue,
+                Some((id, change)) = progress.recv() => {
+                    if guest_mode && let Update::Ended(result) = change {
+                        controller.remove(id);
+                        break result;
+                    }
+                    launch = controller.update(id, change);
+                    continue;
+                }
+                offer = client.next_offer(), if !guest_mode => {
+                    let offer = match offer {
+                        Ok(offer) => offer,
+                        Err(err) => break Err(err),
+                    };
+                    if controller.full() {
+                        let _ = offer.reject();
+                        continue;
+                    }
+                    incoming = incoming.wrapping_add(1) | INCOMING_ID;
+                    let number = if valid_number(offer.caller()) { offer.caller().to_owned() } else { String::new() };
+                    launch = Some(controller.insert(incoming, number, Start::Offer(Box::new(offer))));
+                    continue;
+                }
+            };
+            if request == LocalCommand::Quit {
+                self.stop.cancel();
+                break Ok(());
+            }
+            match controller.request(request, &mut local) {
+                Ok(job) => launch = job,
+                Err(err) => notify(Notification::ControlError(err)),
+            }
+        };
+
+        // Finish each dialog before unregistering, even during a handoff.
+        for slot in controller.calls.values() {
+            slot.stop.cancel();
+        }
+        while workers.next().await.is_some() {}
+        controller.abort_transition();
+        while let Some(&id) = controller.calls.keys().next() {
+            controller.remove(id);
+        }
+        result
+    }
+}
+
+struct Slot {
+    event: Event,
+    actions: mpsc::Sender<Action>,
+    stop: CancellationToken,
+}
+
+enum Action {
+    Answer,
+    SetHeld(bool),
+    Dtmf(String),
+}
+
+enum Start {
+    Dial(String),
+    Offer(Box<OfferedCall>),
+}
+
+struct Job {
+    id: u32,
+    start: Start,
+    actions: mpsc::Receiver<Action>,
+    stop: CancellationToken,
+}
+
+enum Update {
+    Ringback,
+    Connected,
+    HoldResult(bool, Result<()>),
+    Ended(Result<()>),
+}
+
+/// A change of focus is serialized. A failed second leg retrieves only a
+/// call we held automatically, never one the user had explicitly parked.
+#[derive(Debug)]
+enum Transition {
+    Holding { source: u32, next: Option<Command> },
+    Starting { target: u32, previous: Option<u32> },
+}
+
+struct Controller<'a> {
+    calls: BTreeMap<u32, Slot>,
+    transition: Option<Transition>,
+    events: broadcast::Sender<Event>,
+    notify: &'a (dyn Fn(Notification) + Sync),
+    dial_host: String,
+    limit: usize,
+}
+
+impl Controller<'_> {
+    fn pending_dial(&self) -> Option<u32> {
+        match &self.transition {
+            Some(Transition::Holding {
+                next: Some(Command::Dial { id, .. }),
+                ..
+            }) => Some(*id),
+            _ => None,
+        }
     }
 
-    fn publish(&self, state: State) {
-        let event = Event {
-            id: self.id,
-            state,
-            number: self.number.to_owned(),
-        };
+    fn full(&self) -> bool {
+        self.calls.len() + usize::from(self.pending_dial().is_some()) >= self.limit
+    }
+
+    fn publish(&self, event: Event) {
         let _ = self.events.send(event.clone());
         (self.notify)(Notification::State(event));
     }
 
-    fn finish(&self, result: Result<()>) {
-        if let Err(error) = result {
-            (self.notify)(Notification::CallError { id: self.id, error });
+    fn insert(&mut self, id: u32, number: String, start: Start) -> Job {
+        let state = match start {
+            Start::Dial(_) => State::Dialing,
+            Start::Offer(_) => State::Offering,
+        };
+        let event = Event { id, number, state };
+        let (sender, actions) = mpsc::channel(8);
+        let stop = CancellationToken::new();
+        self.calls.insert(
+            id,
+            Slot {
+                event: event.clone(),
+                actions: sender,
+                stop: stop.clone(),
+            },
+        );
+        self.publish(event);
+        Job {
+            id,
+            start,
+            actions,
+            stop,
         }
-        self.publish(State::Disconnected);
+    }
+
+    fn state(&mut self, id: u32, state: State) {
+        if let Some(slot) = self.calls.get_mut(&id) {
+            slot.event.state = state;
+            let event = slot.event.clone();
+            self.publish(event);
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        if let Some(slot) = self.calls.remove(&id) {
+            self.publish(Event {
+                state: State::Disconnected,
+                ..slot.event
+            });
+        }
+    }
+
+    fn connected(&self) -> Option<u32> {
+        self.calls
+            .values()
+            .find(|s| s.event.state == State::Connected)
+            .map(|s| s.event.id)
+    }
+
+    fn unique(&self, state: Option<State>) -> Result<u32> {
+        let mut matches = self
+            .calls
+            .values()
+            .filter(|s| state.is_none_or(|v| s.event.state == v));
+        let id = matches.next().context("No matching call.")?.event.id;
+        ensure!(matches.next().is_none(), "Specify a call ID (see 'calls').");
+        Ok(id)
+    }
+
+    fn request(&mut self, request: LocalCommand, local: &mut u32) -> Result<Option<Job>> {
+        let cmd = match request {
+            LocalCommand::Addressed(cmd) => cmd,
+            LocalCommand::Dial(number) => {
+                let id = *local;
+                *local = if id > INCOMING_ID / 2 {
+                    id - 1
+                } else {
+                    FIRST_LOCAL_ID
+                };
+                Command::Dial { id, number }
+            }
+            LocalCommand::Answer => Command::Answer {
+                id: self.unique(Some(State::Offering))?,
+            },
+            LocalCommand::Hold => Command::Hold {
+                id: self.unique(Some(State::Connected))?,
+            },
+            LocalCommand::Resume => Command::Resume {
+                id: self.unique(Some(State::Held))?,
+            },
+            LocalCommand::Swap => Command::Swap {
+                id: self.unique(Some(State::Held))?,
+            },
+            LocalCommand::Hangup => {
+                let id = match self.transition {
+                    Some(Transition::Starting { target, .. }) => target,
+                    Some(Transition::Holding {
+                        next:
+                            Some(
+                                Command::Dial { id, .. }
+                                | Command::Answer { id }
+                                | Command::Swap { id },
+                            ),
+                        ..
+                    }) => id,
+                    _ => self.connected().map_or_else(|| self.unique(None), Ok)?,
+                };
+                Command::Drop { id }
+            }
+            LocalCommand::Calls => {
+                (self.notify)(Notification::Calls(
+                    self.calls.values().map(|s| s.event.clone()).collect(),
+                ));
+                return Ok(None);
+            }
+            LocalCommand::Dtmf(digits) => {
+                ensure!(
+                    self.transition.is_none(),
+                    "Cannot send DTMF while switching calls."
+                );
+                let id = self.unique(Some(State::Connected))?;
+                self.send(id, Action::Dtmf(digits))?;
+                return Ok(None);
+            }
+            LocalCommand::Quit => unreachable!("quit handled by the service"),
+        };
+
+        if let Command::Drop { id } = cmd {
+            if self.pending_dial() == Some(id)
+                && let Some(Transition::Holding { source, next }) = &mut self.transition
+            {
+                let pending = next.replace(Command::Resume { id: *source });
+                self.cancel_dial(pending);
+            } else {
+                self.calls
+                    .get(&id)
+                    .context("Unknown call ID.")?
+                    .stop
+                    .cancel();
+            }
+            return Ok(None);
+        }
+        if let Command::Dial { id, number } = &cmd {
+            ensure!(
+                !self.calls.contains_key(id) && self.pending_dial() != Some(*id),
+                "Call ID already in use."
+            );
+            if self.full()
+                || self.transition.is_some()
+                || !valid_number(number)
+                || *id == 0
+                || *id >= INCOMING_ID
+            {
+                self.cancel_dial(Some(cmd));
+                bail!("Invalid dial request or no free call slot.");
+            }
+        }
+        ensure!(
+            self.transition.is_none(),
+            "A call operation is already in progress."
+        );
+        let active = self.connected();
+        match cmd {
+            Command::Hold { id } => {
+                ensure!(active == Some(id), "Hold requires a connected call.");
+                self.hold(id, None)?;
+                return Ok(None);
+            }
+            Command::Answer { id } => self.expect(id, State::Offering)?,
+            Command::Resume { id } => {
+                self.expect(id, State::Held)?;
+                ensure!(active.is_none(), "Use swap to switch calls.");
+            }
+            Command::Swap { id } => {
+                self.expect(id, State::Held)?;
+                ensure!(active.is_some(), "Use resume to retrieve the held call.");
+            }
+            Command::Dial { .. } => {}
+            Command::Drop { .. } => unreachable!(),
+        }
+        if let Some(source) = active {
+            self.hold(source, Some(cmd))?;
+            Ok(None)
+        } else {
+            self.start(cmd, None)
+        }
+    }
+
+    fn expect(&self, id: u32, state: State) -> Result<()> {
+        let slot = self.calls.get(&id).context("Unknown call ID.")?;
+        ensure!(
+            slot.event.state == state && !slot.stop.is_cancelled(),
+            "Invalid call state."
+        );
+        Ok(())
+    }
+
+    fn send(&self, id: u32, action: Action) -> Result<()> {
+        let slot = self.calls.get(&id).context("Unknown call ID.")?;
+        ensure!(!slot.stop.is_cancelled(), "Call is ending.");
+        slot.actions
+            .try_send(action)
+            .map_err(|_| anyhow!("Call unavailable or command queue full."))
+    }
+
+    fn hold(&mut self, source: u32, next: Option<Command>) -> Result<()> {
+        if let Err(error) = self.send(source, Action::SetHeld(true)) {
+            self.cancel_dial(next);
+            return Err(error);
+        }
+        self.transition = Some(Transition::Holding { source, next });
+        Ok(())
+    }
+
+    fn start(&mut self, cmd: Command, previous: Option<u32>) -> Result<Option<Job>> {
+        let (target, job) = match cmd {
+            Command::Dial { id, number } => {
+                let uri = format!("sip:{number}@{}", self.dial_host);
+                (id, Some(self.insert(id, number, Start::Dial(uri))))
+            }
+            Command::Answer { id } => {
+                self.send(id, Action::Answer)?;
+                (id, None)
+            }
+            Command::Resume { id } | Command::Swap { id } => {
+                self.send(id, Action::SetHeld(false))?;
+                (id, None)
+            }
+            _ => unreachable!("only dial, answer or retrieve can take focus"),
+        };
+        self.transition = Some(Transition::Starting { target, previous });
+        Ok(job)
+    }
+
+    fn cancel_dial(&self, cmd: Option<Command>) {
+        if let Some(Command::Dial { id, number }) = cmd {
+            self.publish(Event {
+                id,
+                state: State::Disconnected,
+                number,
+            });
+        }
+    }
+
+    fn abort_transition(&mut self) {
+        if let Some(Transition::Holding { next, .. }) = self.transition.take() {
+            self.cancel_dial(next);
+        }
+    }
+
+    fn restore(&mut self, previous: Option<u32>) {
+        if let Some(id) = previous
+            && self.calls.contains_key(&id)
+            && let Err(error) = self.start(Command::Resume { id }, None)
+        {
+            (self.notify)(Notification::ControlError(error));
+        }
+    }
+
+    fn update(&mut self, id: u32, change: Update) -> Option<Job> {
+        match change {
+            Update::Ringback => self.state(id, State::Ringback),
+            Update::Connected | Update::HoldResult(false, Ok(())) => {
+                self.transition = None;
+                self.state(id, State::Connected);
+            }
+            Update::HoldResult(true, Ok(())) => {
+                self.state(id, State::Held);
+                if let Some(Transition::Holding {
+                    source,
+                    next: Some(cmd),
+                }) = self.transition.take()
+                {
+                    let previous = (cmd != Command::Resume { id: source }).then_some(source);
+                    match self.start(cmd, previous) {
+                        Ok(job) => return job,
+                        Err(err) => {
+                            (self.notify)(Notification::ControlError(err));
+                            self.restore(previous);
+                        }
+                    }
+                }
+            }
+            Update::HoldResult(_, Err(error)) => {
+                (self.notify)(Notification::ControlError(error));
+                if let Some(Transition::Starting { previous, .. }) = self.transition {
+                    self.transition = None;
+                    self.restore(previous);
+                } else {
+                    self.abort_transition();
+                }
+            }
+            Update::Ended(result) => {
+                if let Err(error) = result {
+                    (self.notify)(Notification::CallError { id, error });
+                }
+                self.remove(id);
+                match &mut self.transition {
+                    Some(Transition::Starting { target, previous }) if *target == id => {
+                        let rollback = *previous;
+                        self.transition = None;
+                        self.restore(rollback);
+                    }
+                    Some(Transition::Holding { source, .. }) if *source == id => {
+                        self.abort_transition()
+                    }
+                    Some(Transition::Holding { source, next }) if matches!(next.as_ref(), Some(Command::Answer { id: target } | Command::Swap { id: target }) if *target == id) =>
+                    {
+                        // The caller disappeared while we were holding the first call.
+                        *next = Some(Command::Resume { id: *source });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
     }
 }

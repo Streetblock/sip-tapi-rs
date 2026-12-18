@@ -6,7 +6,7 @@ Die erste Ausbaustufe ist ein geräteunabhängiger Telefonie-Kern, den CLI, Wind
 
 | Bereich | Vorhanden und geprüft |
 | --- | --- |
-| SIP und Medien | Registrierung über SIP/WSS, Gastanrufe, ein aktiver Anruf, manuelles Annehmen und Auflegen. WebRTC baut ICE und DTLS-SRTP auf. Das optionale SIP/TLS-Profil mit SDES-SRTP wurde im Sipgate-Pilot mit Cobra unter Windows geprüft. Lokale Tests decken aus- und eingehende Anrufe für beide Profile ab. [SIP](src/sip.rs) · [Loopback-Tests](tests/loopback.rs) |
+| SIP und Medien | Registrierung über SIP/WSS, Gastanrufe, zwei Gespräche pro registriertem Konto in der Konsole, Anklopfen, Halten und Makeln. WebRTC baut ICE und DTLS-SRTP auf. Das optionale SIP/TLS-Profil mit SDES-SRTP wurde im Sipgate-Pilot mit Cobra unter Windows geprüft. Lokale Tests decken aus- und eingehende Anrufe für beide Profile ab. [SIP](src/sip.rs) · [Loopback-Tests](tests/loopback.rs) |
 | Codecs | Opus, PCMU und PCMA. G.722 ist ein wählbarer HD-Fallback. Der Sipgate-Echotest an `10005` hat Opus ausgehandelt, und das Echo kam zurück. G.722 wurde bidirektional im lokalen Test geprüft. [Konfiguration](src/config.rs) · [Loopback-Tests](tests/loopback.rs) |
 | DTMF | Senden über die Rust-Konsole mit ausgehandeltem `telephone-event`. Lokale Tests prüfen den 8-kHz- und den 48-kHz-RTP-Takt und die Rückkehr zur Sprache. [Medien](src/media.rs) · [Loopback-Tests](tests/loopback.rs) |
 | TAPI | Der Windows-Provider stellt `Streetblock SIP` bereit. Klickwahl und die Annahme mit Audio in beide Richtungen wurden mit Cobra und Sipgate im Pilot erprobt. Die Live-Abnahme des neuen Audiopfads steht aus. [Provider](windows/provider.c) · [TAPI-Probe](windows/tapi_probe.c) |
@@ -28,7 +28,7 @@ Die Reihenfolge richtet sich nach dem Nutzen für Cobra und danach, wie viele Fu
 | 5 | Sprachaktivität und Barge-in | Hoch für Sprachdialoge. Eingehende Sprache oder DTMF können eine laufende Ansage unterbrechen. | VAD als Adapter · Abbruch im Audiopfad · mittel |
 | 5 | Programmatische Steuerung und MCP | Sinnvoll nach dem IVR. Werkzeug und KI bedienen dieselbe Gesprächs-API. Ein Sprachagent nutzt zusätzlich die Audioports. | Separater Prozess oder Crate · mittel |
 | Nach Bedarf | Zusätzliche TAPI-Funktionen | TAPI-DTMF, Halten und Transfer einzeln anhand der Cobra-Abnahme bewerten. | Windows-Adapter · klein bis groß je nach Funktion |
-| Offen | Mehrere TAPI-Leitungen und parallele Gespräche | Separat entscheiden, ob Cobra zwischen Leitungen wählen muss und ob mehrere Gespräche gleichzeitig benötigt werden. | Windows-Adapter für Leitungen · Kern und Medien für parallele Gespräche |
+| Nächster Windows-Schritt | Zwei Gespräche auf einer TAPI-Leitung | Aktionen und Zustandswechsel für Anklopfen, Halten und Makeln im Provider abbilden und mit Cobra prüfen. Die Wahl zwischen mehreren Konten bleibt separat. | Windows-Adapter und TAPI-Probe |
 | Nach Bedarf | Impulswahl (IWV) für analoge Altgeräte | Bei Bedarf an einem Wählscheibentelefon umsetzen. Zuerst prüfen, ob der Analogadapter die Wahl bereits in einen SIP-Anruf übersetzt. | Separater Legacy-Adapter · Aufwand hardwareabhängig |
 | Nach Bedarf | Zwei Anrufe verbinden | Sinnvoll für vermittelte Gespräche und externe IVR. Beginnt mit einer PCM-Brücke zwischen zwei getrennten Sitzungen. | Kern und eigener Bridge-Adapter · groß |
 | Nach Bedarf | RTP-Weiterleitung | Für die direkte Weitergabe zwischen Gesprächen bei kompatiblen Medien und messbarem Gewinn prüfen. | Medien · groß |
@@ -36,7 +36,7 @@ Die Reihenfolge richtet sich nach dem Nutzen für Cobra und danach, wie viele Fu
 
 ## Gesprächssteuerung und Cobra-Pilot
 
-Der erste Code-Schritt verschiebt den Gesprächsablauf aus dem CLI in einen Dienst innerhalb des bestehenden Crates. Er besitzt die Sitzungen, vergibt stabile `CallId`s und stellt Befehle für Wählen, Annehmen, Ablehnen, Auflegen und DTMF bereit. Ein Abruf des aktuellen Zustands ergänzt die Ereignisse. So können CLI und TAPI nach einem Adapter-Neustart oder verpassten Ereignissen den Zustand einer laufenden Sitzung erneut einlesen. Der Windows-Adapter übersetzt zwischen den eigenen IPC-IDs und den `CallId`s des Kerns. Die bisherige Beschränkung auf ein aktives Gespräch ist die Ausgangsbasis. [Heutiger Gesprächsablauf](src/bin/sip-tapi.rs) · [TAPI-Protokoll](src/cti.rs)
+Der [Gesprächsdienst](src/call_service.rs) verwaltet zwei Dialoge auf einer Registrierung. Die Konsole zeigt die Gesprächs-IDs mit `calls`. Beim Makeln muss das erste Gespräch gehalten sein, bevor das zweite Audio bekommt. Lokale Tests prüfen beide SIP-Profile, die Rückkehr nach einer abgelehnten Rückfrage und das Besetztverhalten. Im Windows-Hintergrundbetrieb bleibt die Grenze bei einem Gespräch, bis der Provider die zweite Verbindung zuverlässig anzeigen und steuern kann. [Konsole](src/bin/sip-tapi.rs) · [TAPI-Protokoll](src/cti.rs)
 
 **Abnahme.** CLI und TAPI verwenden dieselben Übergänge. Tests decken gleichzeitiges Auflegen und Verbindungsaufbau, Besetzt, Abbruch, Auflegen durch die Gegenstelle und WSS-Verlust ab. Nach einem Verbindungsverlust registriert sich der Client mit begrenztem Backoff erneut und kann einen neuen Anruf führen. Der beendete Anruf hat genau einen Abschlusszustand.
 
@@ -84,7 +84,7 @@ Die Schnittstellen entstehen zuerst im vorhandenen Paket und werden mit zwei Ver
 
 ## Brücke und Messung im Betrieb
 
-Für mehrere TAPI-Leitungen zuerst klären, wie Leitungen SIP-Konten, Rufnummern und Windows-Sitzungen zugeordnet werden. Dazu gehören die Leitungswahl in Cobra, die Zuordnung eingehender Anrufe und die getrennte Anzeige der Gesprächszustände. Für parallele Gespräche zusätzlich festlegen, wie Annehmen, Halten und Auflegen einem Gespräch zugeordnet werden und welches Gespräch das Headset nutzt. Die Entscheidung über Leitungen und parallele Gespräche bleibt offen, bis der Einsatzfall klar ist.
+Für mehrere TAPI-Leitungen zuerst klären, wie Leitungen SIP-Konten, Rufnummern und Windows-Sitzungen zugeordnet werden. Dazu gehören die Leitungswahl in Cobra, die Zuordnung eingehender Anrufe und die getrennte Anzeige der Gesprächszustände. Für zwei Gespräche auf einer Leitung übernimmt der Provider künftig die Zuordnung zwischen TAPI-Handles und den Gesprächs-IDs des Kerns.
 
 Eine Brücke braucht zwei unabhängig geführte SIP-Sitzungen mit eigenen Call-IDs, SRTP-Verbindungen und RTP-Takten. Eine erste PCM-Brücke koppelt beide Richtungen mit Formatwandlung, zum Beispiel zwischen 8 und 16 kHz. Die Tests prüfen beide Richtungen, eine ausfallende Verbindung und wohin ein DTMF-Ereignis gehört. Paketbasierte Weiterleitung ist eine weitere Ausbaustufe für kompatible Codecs und Paketformate. Sie muss RTP-Zeitstempel, Sequenznummern und RTCP je Verbindung korrekt behandeln. Für eine direkte FRITZ!Box- oder PBX-Anbindung ist die Unterstützung des jeweiligen SIP- und Medien-Transports eine eigene Voraussetzung. [RTP-Mixer und -Translatoren](https://www.rfc-editor.org/rfc/rfc3550.html#section-7)
 

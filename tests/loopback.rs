@@ -11,6 +11,8 @@ use rsipstack::transport::stream::{SipCodec, SipCodecType};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use sip_tapi_rs::call_service::{CallService, Command, Event, LocalCommand, Notification, State};
 use sip_tapi_rs::config::{AudioCodec, Config, SipConfig};
+#[cfg(feature = "classic-sip")]
+use sip_tapi_rs::media::PcmIo;
 use sip_tapi_rs::media::{Media, MediaPlayer, PeerConnectionState, RtpObserver, RtpPacket};
 use sip_tapi_rs::sip::{Call, SipClient, TlsRegistration};
 use tempfile::TempDir;
@@ -283,20 +285,63 @@ async fn call_service_routes_addressed_and_local_commands_without_headset() -> R
             .await
             .context("headless PCM exchange timed out")??;
 
+            // Both dialogs are routed to Bob by this two-endpoint proxy.
+            // A second outbound call must park the first, not replace it.
             addressed
                 .send(Command::Dial {
                     id: 24,
                     number: "201".into(),
                 })
                 .await?;
-            assert_eq!(
-                observed.recv().await?,
-                Event {
-                    id: 24,
-                    state: State::Disconnected,
-                    number: "201".into(),
-                }
-            );
+            expect_state(&mut observed, 23, State::Held).await?;
+            let mut consultation = bob
+                .answer_next(Media::new(&[], AudioCodec::Pcmu).await?)
+                .await?;
+            for state in [State::Dialing, State::Ringback, State::Connected] {
+                expect_state(&mut observed, 24, state).await?;
+            }
+            let _consultation_pcm = pcm_ports
+                .recv()
+                .await
+                .context("missing consultation ports")?;
+            assert!(call.media.subscribe_hold().is_held());
+            addressed
+                .send(Command::Dial {
+                    id: 25,
+                    number: "202".into(),
+                })
+                .await?;
+            expect_state(&mut observed, 25, State::Disconnected).await?;
+            assert!(!call.has_ended() && !consultation.has_ended());
+
+            addressed.send(Command::Drop { id: 24 }).await?;
+            expect_state(&mut observed, 24, State::Disconnected).await?;
+            consultation.ended().await;
+            drop(consultation);
+            addressed.send(Command::Resume { id: 23 }).await?;
+            expect_state(&mut observed, 23, State::Connected).await?;
+            assert!(!call.media.subscribe_hold().is_held());
+
+            // A declined consultation must restore the original conversation
+            // without a manual resume and without allocating new audio ports.
+            addressed
+                .send(Command::Dial {
+                    id: 26,
+                    number: "203".into(),
+                })
+                .await?;
+            expect_state(&mut observed, 23, State::Held).await?;
+            expect_state(&mut observed, 26, State::Dialing).await?;
+            let pending = bob.next_offer().await?;
+            expect_state(&mut observed, 26, State::Ringback).await?;
+            pending.reject()?;
+            expect_state(&mut observed, 26, State::Disconnected).await?;
+            expect_state(&mut observed, 23, State::Connected).await?;
+            assert!(!call.media.subscribe_hold().is_held());
+            assert!(matches!(
+                pcm_ports.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
 
             local.send(LocalCommand::Hangup).await?;
             timeout(Duration::from_secs(5), call.ended())
@@ -361,6 +406,133 @@ async fn call_service_routes_addressed_and_local_commands_without_headset() -> R
     .context("headset-free call service loopback timed out")?
 }
 
+async fn expect_state(
+    events: &mut broadcast::Receiver<Event>,
+    id: u32,
+    state: State,
+) -> Result<()> {
+    let event = timeout(Duration::from_secs(8), events.recv())
+        .await
+        .with_context(|| format!("no {state:?} event for call {id}"))??;
+    assert_eq!((event.id, event.state), (id, state));
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_call_controller_returns_busy_while_the_first_call_stays_connected() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (sip, _cert_files, proxy) = proxy().await?;
+        let bob_config = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..sip.clone()
+        };
+        let config = Config {
+            sip,
+            audio_codecs: None,
+            audio_codec: Some(AudioCodec::Pcmu),
+            ice_servers: Vec::new(),
+        };
+        let (alice, mut bob) = tokio::try_join!(
+            SipClient::connect(&config.sip, PASSWORD.into(), true),
+            SipClient::connect(&bob_config, PASSWORD.into(), true),
+        )?;
+        let (commands, requests) = mpsc::channel(4);
+        let (local, console) = mpsc::channel(4);
+        let (events, mut observed) = broadcast::channel(8);
+        let service =
+            CallService::new(requests, console, events, CancellationToken::new()).single_call();
+        let run = service.run(alice, &config, |media| Ok(media.open_pcm()?.1), |_| {});
+        let drive = async {
+            commands
+                .send(Command::Dial {
+                    id: 1,
+                    number: "200".into(),
+                })
+                .await?;
+            let mut first = bob
+                .answer_next(Media::new(&[], AudioCodec::Pcmu).await?)
+                .await?;
+            for state in [State::Dialing, State::Ringback, State::Connected] {
+                expect_state(&mut observed, 1, state).await?;
+            }
+            expect_busy(&bob, AudioCodec::Pcmu).await?;
+            commands
+                .send(Command::Dial {
+                    id: 2,
+                    number: "201".into(),
+                })
+                .await?;
+            expect_state(&mut observed, 2, State::Disconnected).await?;
+            assert!(!first.has_ended() && !first.media.subscribe_hold().is_held());
+            first.hangup().await?;
+            expect_state(&mut observed, 1, State::Disconnected).await?;
+            local.send(LocalCommand::Quit).await?;
+            bob.close().await
+        };
+        tokio::try_join!(run, drive)?;
+        assert_eq!(proxy.await??, [2, 2]);
+        Ok(())
+    })
+    .await
+    .context("single-call busy test timed out")?
+}
+
+async fn expect_busy(caller: &SipClient, codec: AudioCodec) -> Result<()> {
+    let media = caller.create_media(&[], &[codec]).await?;
+    let Err(error) = caller.dial("sip:alice@example.invalid", media).await else {
+        anyhow::bail!("incoming call connected despite the receiving side being full")
+    };
+    ensure!(
+        error.to_string().contains("486"),
+        "expected SIP 486, got {error:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn either_endpoint_can_keep_a_web_rtc_call_held() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let mut pair =
+            Pair::connect_with_codecs(&[AudioCodec::Opus, AudioCodec::Pcma], &[AudioCodec::Pcma])
+                .await?;
+        let mut alice = pair.alice_call.media.subscribe_hold();
+        let mut bob = pair.bob_call.media.subscribe_hold();
+
+        pair.alice_call.set_held(true).await?;
+        assert!(alice.is_held() && bob.is_held());
+        pair.bob_call.set_held(true).await?;
+        pair.alice_call.set_held(false).await?;
+        assert!(alice.is_held() && bob.is_held());
+        assert!(pair.alice_call.media.player().queue_dtmf("#").is_err());
+        pair.bob_call.set_held(false).await?;
+        assert!(!alice.is_held() && !bob.is_held());
+
+        let mut output = pair.alice_call.media.subscribe_pcm();
+        pair.bob_call.media.player().play(&[3_000; 320]).await?;
+        check_pcm_signal(&mut output, 3_000).await?;
+        pair.finish().await
+    })
+    .await
+    .context("independent local and remote holds timed out")?
+}
+
+#[tokio::test]
+async fn overlapping_reinvites_retry_without_abandoning_the_dialog() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let mut pair = Pair::connect(AudioCodec::Pcmu, false).await?;
+        tokio::try_join!(pair.alice_call.set_held(true), pair.bob_call.set_held(true),)?;
+        pair.bob_call.set_held(false).await?;
+        assert!(pair.bob_call.media.subscribe_hold().is_held());
+        pair.alice_call.set_held(false).await?;
+        assert!(!pair.alice_call.media.subscribe_hold().is_held());
+        assert!(!pair.bob_call.media.subscribe_hold().is_held());
+        pair.finish().await
+    })
+    .await
+    .context("overlapping re-INVITEs timed out")?
+}
+
 #[tokio::test]
 async fn manual_incoming_offer_can_be_answered_or_declined() -> Result<()> {
     timeout(TEST_DEADLINE, async {
@@ -370,7 +542,7 @@ async fn manual_incoming_offer_can_be_answered_or_declined() -> Result<()> {
             auth_user: Some("bob-auth".into()),
             ..config.clone()
         };
-        let (alice, mut bob) = tokio::try_join!(
+        let (alice, bob) = tokio::try_join!(
             SipClient::connect(&config, PASSWORD.into(), false),
             SipClient::connect(&bob_config, PASSWORD.into(), true),
         )
@@ -1635,6 +1807,146 @@ async fn classic_tls_authenticates_and_unregisters_on_one_verified_connection() 
 
 #[tokio::test]
 #[cfg(feature = "classic-sip")]
+async fn classic_call_waiting_swaps_audio_and_releases_only_the_ended_dialog() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, sip, _cert_files) = local_registrar().await?;
+        let port = listener.local_addr()?.port();
+        let proxy = tokio::spawn(call_waiting_proxy(listener, acceptor));
+        let config = Config {
+            sip,
+            audio_codecs: None,
+            audio_codec: Some(AudioCodec::Pcma),
+            ice_servers: Vec::new(),
+        };
+        // The proxy accepts the three authenticated TLS flows in registration order.
+        let alice =
+            SipClient::connect_tls(&config.sip, "127.0.0.1", port, PASSWORD.into(), true).await?;
+        let caller = async |number: &str| {
+            let sip = SipConfig {
+                address: format!("sip:{number}@example.invalid"),
+                auth_user: Some(format!("{number}-auth")),
+                ..config.sip.clone()
+            };
+            SipClient::connect_tls(&sip, "127.0.0.1", port, PASSWORD.into(), false).await
+        };
+        let bob = caller("200").await?;
+        let carol = caller("300").await?;
+
+        let (commands, requests) = mpsc::channel(4);
+        let (local, console) = mpsc::channel(4);
+        let (events, mut observed) = broadcast::channel(16);
+        let (audio_tx, mut audio_rx) = mpsc::unbounded_channel();
+        let service = CallService::new(requests, console, events, CancellationToken::new());
+        let run = service.run(
+            alice,
+            &config,
+            |media| {
+                let (ports, driver) = media.open_pcm()?;
+                audio_tx.send(ports).context("missing audio receiver")?;
+                Ok(driver)
+            },
+            |_| {},
+        );
+        let drive = async {
+            let (mut first, a) = answer_call(&bob, "200", &commands, &mut observed, None).await?;
+            let mut pcm_a = audio_rx.recv().await.context("missing first audio ports")?;
+            let (mut second, b) =
+                answer_call(&carol, "300", &commands, &mut observed, Some(a)).await?;
+            let mut pcm_b = audio_rx
+                .recv()
+                .await
+                .context("missing second audio ports")?;
+            assert_ne!(a, b);
+            check_audio_focus(&second, &mut pcm_b, &first, &pcm_a).await?;
+
+            // Bob has a free slot, but Alice now has a held and an active call.
+            expect_busy(&bob, AudioCodec::Pcma).await?;
+
+            commands.send(Command::Swap { id: a }).await?;
+            expect_state(&mut observed, b, State::Held).await?;
+            expect_state(&mut observed, a, State::Connected).await?;
+            check_audio_focus(&first, &mut pcm_a, &second, &pcm_b).await?;
+
+            second.hangup().await?;
+            expect_state(&mut observed, b, State::Disconnected).await?;
+            assert!(!first.has_ended());
+            commands.send(Command::Hold { id: a }).await?;
+            expect_state(&mut observed, a, State::Held).await?;
+            commands.send(Command::Resume { id: a }).await?;
+            expect_state(&mut observed, a, State::Connected).await?;
+            commands.send(Command::Drop { id: a }).await?;
+            expect_state(&mut observed, a, State::Disconnected).await?;
+            first.ended().await;
+            local.send(LocalCommand::Quit).await?;
+            tokio::try_join!(bob.close(), carol.close())?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(run, drive)?;
+        assert_eq!(proxy.await??, [2, 2, 2]);
+        Ok(())
+    })
+    .await
+    .context("SIP/TLS call waiting test timed out")?
+}
+
+#[cfg(feature = "classic-sip")]
+async fn answer_call(
+    caller: &SipClient,
+    number: &str,
+    commands: &mpsc::Sender<Command>,
+    observed: &mut broadcast::Receiver<Event>,
+    previous: Option<u32>,
+) -> Result<(Call, u32)> {
+    let media = caller.create_media(&[], &[AudioCodec::Pcma]).await?;
+    let answer = async {
+        let offer = observed.recv().await?;
+        assert_eq!(offer.state, State::Offering);
+        assert_eq!(offer.number, number);
+        commands.send(Command::Answer { id: offer.id }).await?;
+        if let Some(id) = previous {
+            expect_state(observed, id, State::Held).await?;
+        }
+        expect_state(observed, offer.id, State::Connected).await?;
+        Ok::<_, anyhow::Error>(offer.id)
+    };
+    tokio::try_join!(caller.dial("sip:alice@example.invalid", media), answer)
+}
+
+#[cfg(feature = "classic-sip")]
+async fn check_audio_focus(
+    active: &Call,
+    active_pcm: &mut PcmIo,
+    held: &Call,
+    held_pcm: &PcmIo,
+) -> Result<()> {
+    assert!(!active.media.subscribe_hold().is_held());
+    assert!(held.media.subscribe_hold().is_held());
+    assert!(held.media.player().queue_dtmf("#").is_err());
+    let mut audible = active.media.subscribe_pcm();
+    let mut parked = held.media.subscribe_pcm();
+    // Wait for the first post-resume tick. Audio submitted while held must
+    // never spill into a resumed call, even if its input is still open.
+    check_samples(audible.recv().await?, 0);
+    held_pcm.input.send(vec![-5_000; 160 * 3]).await?;
+    active_pcm.input.send(vec![3_000; 160]).await?;
+    check_pcm_signal(&mut audible, 3_000).await?;
+    active.media.player().play(&[7_000; 160]).await?;
+    check_pcm_signal(&mut active_pcm.output, 7_000).await?;
+    // Drive the test from real 20 ms frames, not a wall-clock sleep.
+    for _ in 0..8 {
+        check_samples(audible.recv().await?, 0);
+    }
+    loop {
+        match parked.try_recv() {
+            Ok(frame) => check_samples(frame, 0),
+            Err(broadcast::error::TryRecvError::Empty) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(feature = "classic-sip")]
 async fn classic_sip_tls_call_carries_pcma_and_dtmf_over_srtp() -> Result<()> {
     timeout(TEST_DEADLINE, async {
         let pair =
@@ -1745,6 +2057,104 @@ async fn classic_sip_tls_call_carries_g722_and_dtmf_over_srtp() -> Result<()> {
     })
     .await
     .context("classic SIP/TLS G.722 loopback timed out")?
+}
+
+#[cfg(feature = "classic-sip")]
+async fn call_waiting_proxy(listener: TcpListener, acceptor: TlsAcceptor) -> Result<[u32; 3]> {
+    let (to_alice, alice_rx) = mpsc::channel(16);
+    let (from_alice, mut outgoing) = mpsc::channel(16);
+    let (to_bob, bob_rx) = mpsc::channel(16);
+    let (to_carol, carol_rx) = mpsc::channel(16);
+    let mut peers = Vec::new();
+    for (forward, inbox) in [
+        (from_alice, alice_rx),
+        (to_alice.clone(), bob_rx),
+        (to_alice, carol_rx),
+    ] {
+        let (stream, _) = listener.accept().await?;
+        peers.push(tokio::spawn(classic_proxy_endpoint(
+            stream,
+            acceptor.clone(),
+            forward,
+            inbox,
+        )));
+    }
+
+    // Both callers always dial Alice. In the reverse direction, match the
+    // remote identity even for BYE or re-INVITE initiated by Alice.
+    let mut previous = [None, None];
+    let mut changes = Vec::new();
+    while let Some(message) = outgoing.recv().await {
+        let remote = match &message {
+            SipMessage::Request(request) => {
+                request.headers.iter().find(|h| matches!(h, Header::To(_)))
+            }
+            SipMessage::Response(response) => response
+                .headers
+                .iter()
+                .find(|h| matches!(h, Header::From(_))),
+        }
+        .context("missing remote identity in SIP message")?;
+        let (target, index) = if remote.value().contains("sip:200@") {
+            (&to_bob, 0)
+        } else {
+            ensure!(remote.value().contains("sip:300@"), "unexpected SIP peer");
+            (&to_carol, 1)
+        };
+        let body = match &message {
+            SipMessage::Response(response) => response.body(),
+            SipMessage::Request(request) => request.body(),
+        };
+        if !body.is_empty() {
+            let sdp = std::str::from_utf8(body)?;
+            let (version, stable) = stable_classic_sdp(sdp)?;
+            if let Some((old_version, original)) = &previous[index] {
+                ensure!(version > *old_version, "SDP version did not advance");
+                ensure!(
+                    &stable == original,
+                    "hold changed the negotiated SRTP session"
+                );
+                let held = sdp.lines().any(|line| line == "a=inactive");
+                ensure!(
+                    held || sdp.lines().any(|line| line == "a=sendrecv"),
+                    "missing hold direction"
+                );
+                changes.push((index, held));
+            }
+            previous[index] = Some((version, stable));
+        }
+        let _ = target.send(message).await;
+    }
+    // Auto-hold Bob, swap from Carol to Bob, then hold and retrieve Bob.
+    assert_eq!(
+        changes,
+        [(0, true), (1, true), (0, false), (0, true), (0, false)]
+    );
+    let mut registrations = [0; 3];
+    for (count, peer) in registrations.iter_mut().zip(peers) {
+        *count = peer.await??;
+    }
+    Ok(registrations)
+}
+
+#[cfg(feature = "classic-sip")]
+fn stable_classic_sdp(sdp: &str) -> Result<(u64, Vec<String>)> {
+    // Compare every line other than the media direction and origin version.
+    // Never print the SDP in an assertion, since it includes SDES keys.
+    let mut version = None;
+    let mut stable = Vec::new();
+    for line in sdp.lines() {
+        if line.starts_with("o=") {
+            let mut fields: Vec<_> = line.split_ascii_whitespace().collect();
+            let field = fields.get_mut(2).context("missing SDP origin version")?;
+            version = Some(field.parse()?);
+            *field = "-";
+            stable.push(fields.join(" "));
+        } else if !matches!(line, "a=inactive" | "a=sendrecv") {
+            stable.push(line.to_owned());
+        }
+    }
+    Ok((version.context("missing SDP origin")?, stable))
 }
 
 #[cfg(feature = "classic-sip")]
@@ -1924,6 +2334,10 @@ fn registration_response(request: &Request, transport: &str) -> Result<Response>
         .context("REGISTER has no To header")?;
     let expected_user = if aor.value().contains("sip:alice@example.invalid") {
         "alice-auth"
+    } else if aor.value().contains("sip:200@example.invalid") {
+        "200-auth"
+    } else if aor.value().contains("sip:300@example.invalid") {
+        "300-auth"
     } else {
         ensure!(
             aor.value().contains("sip:bob@example.invalid"),
