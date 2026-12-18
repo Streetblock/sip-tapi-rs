@@ -100,6 +100,7 @@ impl Job {
         }
         let result = async {
             let mut digits = call.media.take_dtmf()?;
+            call.media.attach_conference(id, self.conference.clone());
             // The lock protects only the synchronous factory call. Never
             // hold it over an await or require a Send headset stream.
             let driver = start_audio.lock().map_err(|_| anyhow!("audio factory unavailable"))?(&mut call.media)?;

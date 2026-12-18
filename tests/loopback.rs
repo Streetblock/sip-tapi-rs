@@ -11,9 +11,7 @@ use rsipstack::transport::stream::{SipCodec, SipCodecType};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use sip_tapi_rs::call_service::{CallService, Command, Event, LocalCommand, Notification, State};
 use sip_tapi_rs::config::{AudioCodec, Config, SipConfig};
-#[cfg(feature = "classic-sip")]
-use sip_tapi_rs::media::PcmIo;
-use sip_tapi_rs::media::{Media, MediaPlayer, PeerConnectionState, RtpObserver, RtpPacket};
+use sip_tapi_rs::media::{Media, MediaPlayer, PcmIo, PeerConnectionState, RtpObserver, RtpPacket};
 use sip_tapi_rs::sip::{Call, SipClient, TlsRegistration};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -1805,17 +1803,31 @@ async fn classic_tls_authenticates_and_unregisters_on_one_verified_connection() 
     .context("classic SIP/TLS registration loopback timed out")?
 }
 
-#[tokio::test]
 #[cfg(feature = "classic-sip")]
-async fn classic_call_waiting_swaps_audio_and_releases_only_the_ended_dialog() -> Result<()> {
+type TestLeg = (Call, u32, PcmIo);
+
+// Two independent callers, the softphone under test and a routing-only proxy.
+// Each leg has its own SRTP keys, negotiated codec and media clock.
+#[cfg(feature = "classic-sip")]
+async fn classic_two_calls(
+    first_codec: AudioCodec,
+    expected_changes: &'static [(usize, bool)],
+    exercise: impl AsyncFnOnce(
+        &SipClient,
+        &mpsc::Sender<Command>,
+        &mut broadcast::Receiver<Event>,
+        TestLeg,
+        TestLeg,
+    ) -> Result<()>,
+) -> Result<()> {
     timeout(TEST_DEADLINE, async {
         let (listener, acceptor, sip, _cert_files) = local_registrar().await?;
         let port = listener.local_addr()?.port();
-        let proxy = tokio::spawn(call_waiting_proxy(listener, acceptor));
+        let proxy = tokio::spawn(call_waiting_proxy(listener, acceptor, expected_changes));
         let config = Config {
             sip,
-            audio_codecs: None,
-            audio_codec: Some(AudioCodec::Pcma),
+            audio_codecs: Some(vec![AudioCodec::Pcma, AudioCodec::G722]),
+            audio_codec: None,
             ice_servers: Vec::new(),
         };
         // The proxy accepts the three authenticated TLS flows in registration order.
@@ -1848,35 +1860,31 @@ async fn classic_call_waiting_swaps_audio_and_releases_only_the_ended_dialog() -
             |_| {},
         );
         let drive = async {
-            let (mut first, a) = answer_call(&bob, "200", &commands, &mut observed, None).await?;
-            let mut pcm_a = audio_rx.recv().await.context("missing first audio ports")?;
-            let (mut second, b) =
-                answer_call(&carol, "300", &commands, &mut observed, Some(a)).await?;
-            let mut pcm_b = audio_rx
+            let (first, a) =
+                answer_call(&bob, "200", first_codec, &commands, &mut observed, None).await?;
+            let pcm_a = audio_rx.recv().await.context("missing first audio ports")?;
+            let (second, b) = answer_call(
+                &carol,
+                "300",
+                AudioCodec::Pcma,
+                &commands,
+                &mut observed,
+                Some(a),
+            )
+            .await?;
+            let pcm_b = audio_rx
                 .recv()
                 .await
                 .context("missing second audio ports")?;
             assert_ne!(a, b);
-            check_audio_focus(&second, &mut pcm_b, &first, &pcm_a).await?;
-
-            // Bob has a free slot, but Alice now has a held and an active call.
-            expect_busy(&bob, AudioCodec::Pcma).await?;
-
-            commands.send(Command::Swap { id: a }).await?;
-            expect_state(&mut observed, b, State::Held).await?;
-            expect_state(&mut observed, a, State::Connected).await?;
-            check_audio_focus(&first, &mut pcm_a, &second, &pcm_b).await?;
-
-            second.hangup().await?;
-            expect_state(&mut observed, b, State::Disconnected).await?;
-            assert!(!first.has_ended());
-            commands.send(Command::Hold { id: a }).await?;
-            expect_state(&mut observed, a, State::Held).await?;
-            commands.send(Command::Resume { id: a }).await?;
-            expect_state(&mut observed, a, State::Connected).await?;
-            commands.send(Command::Drop { id: a }).await?;
-            expect_state(&mut observed, a, State::Disconnected).await?;
-            first.ended().await;
+            exercise(
+                &bob,
+                &commands,
+                &mut observed,
+                (first, a, pcm_a),
+                (second, b, pcm_b),
+            )
+            .await?;
             local.send(LocalCommand::Quit).await?;
             tokio::try_join!(bob.close(), carol.close())?;
             Ok::<_, anyhow::Error>(())
@@ -1886,18 +1894,297 @@ async fn classic_call_waiting_swaps_audio_and_releases_only_the_ended_dialog() -
         Ok(())
     })
     .await
-    .context("SIP/TLS call waiting test timed out")?
+    .context("two-call SIP/TLS test timed out")?
 }
 
+#[tokio::test]
 #[cfg(feature = "classic-sip")]
+async fn classic_call_waiting_swaps_audio_and_releases_only_the_ended_dialog() -> Result<()> {
+    classic_two_calls(
+        AudioCodec::Pcma,
+        // Auto-hold Bob, swap from Carol to Bob, then hold and retrieve Bob.
+        &[(0, true), (1, true), (0, false), (0, true), (0, false)],
+        async |bob, commands, observed, (mut first, a, mut pcm_a), (mut second, b, mut pcm_b)| {
+            check_audio_focus(&second, &mut pcm_b, &first, &pcm_a).await?;
+
+            // Bob has a free slot, but Alice now has a held and an active call.
+            expect_busy(bob, AudioCodec::Pcma).await?;
+
+            commands.send(Command::Swap { id: a }).await?;
+            expect_state(observed, b, State::Held).await?;
+            expect_state(observed, a, State::Connected).await?;
+            check_audio_focus(&first, &mut pcm_a, &second, &pcm_b).await?;
+
+            second.hangup().await?;
+            expect_state(observed, b, State::Disconnected).await?;
+            assert!(!first.has_ended());
+            commands.send(Command::Hold { id: a }).await?;
+            expect_state(observed, a, State::Held).await?;
+            commands.send(Command::Resume { id: a }).await?;
+            expect_state(observed, a, State::Connected).await?;
+            commands.send(Command::Drop { id: a }).await?;
+            expect_state(observed, a, State::Disconnected).await?;
+            first.ended().await;
+            Ok(())
+        },
+    )
+    .await
+}
+
+mod conference {
+    use super::*;
+
+    // Integral periods per 20 ms frame, below both codecs' Nyquist frequencies.
+    // The fourth tone is sent to the unused device port to catch a second mic.
+    const TONES: [f64; 4] = [500.0, 1150.0, 1750.0, 2450.0];
+
+    fn tone(rate: u32, source: usize) -> Vec<i16> {
+        wideband_test_tone(TONES[source])
+            .into_iter()
+            .step_by((16_000 / rate) as usize)
+            .collect()
+    }
+
+    // Decode the amplitude of each source independently. Phase varies with
+    // the G.722 filter delay. Both wanted signals must overlap in each mix.
+    async fn hear(mut output: broadcast::Receiver<Arc<[i16]>>, expected: &[usize]) -> Result<()> {
+        let mut matches = 0;
+        for _ in 0..10 {
+            let frame = output.recv().await?;
+            assert!(matches!(frame.len(), 160 | 320));
+            let levels = TONES.map(|frequency| {
+                let mut i = 0.0;
+                let mut q = 0.0;
+                for (n, &sample) in frame.iter().enumerate() {
+                    let phase = tone_phase(n, frequency * 320.0 / frame.len() as f64);
+                    i += f64::from(sample) * phase.cos();
+                    q += f64::from(sample) * phase.sin();
+                }
+                2.0 * i.hypot(q) / frame.len() as f64
+            });
+            for (source, level) in levels.iter().enumerate() {
+                assert!(
+                    expected.contains(&source) || *level < 1_000.0,
+                    "unexpected source {source}, wanted {expected:?}, levels {levels:?}"
+                );
+            }
+            if expected.iter().all(|&source| levels[source] > 2_000.0) {
+                matches += 1;
+            }
+        }
+        ensure!(matches >= 4, "only {matches} frames contained {expected:?}");
+        Ok(())
+    }
+
+    async fn check_mix(bob: &Call, carol: &Call, device: &PcmIo, suppressed: &PcmIo) -> Result<()> {
+        assert!(!bob.media.subscribe_hold().is_held());
+        assert!(!carol.media.subscribe_hold().is_held());
+        // Drive the test from actual RTP ticks after the resume rather than
+        // sleeping. The first tick discards pre-conference microphone input.
+        let mut from_bob = bob.media.subscribe_pcm();
+        let mut from_carol = carol.media.subscribe_pcm();
+        for _ in 0..3 {
+            tokio::try_join!(from_bob.recv(), from_carol.recv())?;
+        }
+        let speaker = device.output.resubscribe();
+        let muted = suppressed.output.resubscribe();
+        device.input.send(tone(device.sample_rate, 0)).await?;
+        suppressed
+            .input
+            .send(tone(suppressed.sample_rate, 3))
+            .await?;
+        let (one, two) = (bob.media.player(), carol.media.player());
+        let bob_voice = tone(16_000, 1);
+        let carol_voice = tone(8_000, 2);
+        tokio::try_join!(
+            one.play(&bob_voice),
+            two.play(&carol_voice),
+            hear(speaker, &[1, 2]),
+            hear(from_bob, &[0, 2]),
+            hear(from_carol, &[0, 1]),
+        )?;
+        assert!(muted.is_empty(), "second speaker was active");
+        Ok(())
+    }
+
+    #[cfg(feature = "classic-sip")]
+    async fn check_private(remote: &Call, device: &PcmIo, source: usize) -> Result<()> {
+        let mut audible = remote.media.subscribe_pcm();
+        for _ in 0..3 {
+            audible.recv().await?;
+        }
+        device.input.send(tone(device.sample_rate, 0)).await?;
+        let player = remote.media.player();
+        let voice = tone(remote.media.pcm_sample_rate()?, source);
+        let expected = [source];
+        tokio::try_join!(
+            player.play(&voice),
+            hear(device.output.resubscribe(), &expected),
+            hear(audible, &[0]),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wss_conference_joins_and_ends_both_webrtc_dialogs() -> Result<()> {
+        timeout(TEST_DEADLINE, async {
+            // The WSS fixture routes two independent dialogs to one registered
+            // peer. Different codecs and tones distinguish their media paths.
+            let (sip, _cert_files, proxy) = proxy().await?;
+            let caller = SipConfig {
+                address: "sip:200@example.invalid".into(),
+                auth_user: Some("200-auth".into()),
+                ..sip.clone()
+            };
+            let config = Config {
+                sip,
+                audio_codecs: Some(vec![AudioCodec::Opus, AudioCodec::Pcma]),
+                audio_codec: None,
+                ice_servers: Vec::new(),
+            };
+            let (alice, bob) = tokio::try_join!(
+                SipClient::connect(&config.sip, PASSWORD.into(), true),
+                SipClient::connect(&caller, PASSWORD.into(), false),
+            )?;
+            let (commands, requests) = mpsc::channel(4);
+            let (local, console) = mpsc::channel(4);
+            let (events, mut observed) = broadcast::channel(16);
+            let (audio_tx, mut audio_rx) = mpsc::unbounded_channel();
+            let service = CallService::new(requests, console, events, CancellationToken::new());
+            let run = service.run(
+                alice,
+                &config,
+                |media| {
+                    let (ports, driver) = media.open_pcm()?;
+                    audio_tx.send(ports).context("missing audio receiver")?;
+                    Ok(driver)
+                },
+                |_| {},
+            );
+            let drive = async {
+                let (mut first, a) = answer_call(
+                    &bob,
+                    "200",
+                    AudioCodec::Opus,
+                    &commands,
+                    &mut observed,
+                    None,
+                )
+                .await?;
+                let (mut second, b) = answer_call(
+                    &bob,
+                    "200",
+                    AudioCodec::Pcma,
+                    &commands,
+                    &mut observed,
+                    Some(a),
+                )
+                .await?;
+                let pcm_a = audio_rx.recv().await.context("missing first audio ports")?;
+                let pcm_b = audio_rx
+                    .recv()
+                    .await
+                    .context("missing second audio ports")?;
+                assert_eq!((pcm_a.sample_rate, pcm_b.sample_rate), (16_000, 8_000));
+                local.send(LocalCommand::Conference).await?;
+                expect_state(&mut observed, b, State::Conferenced).await?;
+                expect_state(&mut observed, a, State::Conferenced).await?;
+                check_mix(&first, &second, &pcm_b, &pcm_a).await?;
+
+                local.send(LocalCommand::HangupConference).await?;
+                let first_end = observed.recv().await?;
+                let second_end = observed.recv().await?;
+                assert_eq!(first_end.state, State::Disconnected);
+                assert_eq!(second_end.state, State::Disconnected);
+                assert_eq!(
+                    [first_end.id, second_end.id].map(|id| id == a || id == b),
+                    [true; 2]
+                );
+                assert_ne!(first_end.id, second_end.id);
+                tokio::join!(first.ended(), second.ended());
+                local.send(LocalCommand::Quit).await?;
+                bob.close().await
+            };
+            tokio::try_join!(run, drive)?;
+            assert_eq!(proxy.await??, [2, 2]);
+            Ok(())
+        })
+        .await
+        .context("WSS conference timed out")?
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "classic-sip")]
+    async fn classic_conference_mixes_two_codecs_splits_rejoins_and_survives_owner_bye()
+    -> Result<()> {
+        classic_two_calls(
+            AudioCodec::G722,
+            // Only ordinary hold and resume requests reach the test proxy.
+            &[
+                (0, true),
+                (0, false),
+                (1, true),
+                (1, false),
+                (1, true),
+                (1, false),
+            ],
+            async |_, commands, events, (mut bob, a, pcm_a), (mut carol, b, pcm_b)| {
+                assert_eq!((pcm_a.sample_rate, pcm_b.sample_rate), (16_000, 8_000));
+                commands
+                    .send(Command::Conference { id: a, other: b })
+                    .await?;
+                expect_state(events, b, State::Conferenced).await?;
+                expect_state(events, a, State::Conferenced).await?;
+                check_mix(&bob, &carol, &pcm_b, &pcm_a).await?;
+
+                // Carol independently holds her dialog. Alice must still
+                // hear Bob, even though Carol's leg owns Alice's device.
+                carol.set_held(true).await?;
+                check_private(&bob, &pcm_b, 1).await?;
+                carol.set_held(false).await?;
+                check_mix(&bob, &carol, &pcm_b, &pcm_a).await?;
+
+                // Split off the original device owner. Only Bob and Alice
+                // can hear each other until the next successful join.
+                commands.send(Command::Split { id: b }).await?;
+                expect_state(events, b, State::Held).await?;
+                expect_state(events, a, State::Connected).await?;
+                assert!(carol.media.subscribe_hold().is_held());
+                let held = carol.media.subscribe_pcm();
+                pcm_b.input.send(tone(pcm_b.sample_rate, 3)).await?;
+                check_private(&bob, &pcm_a, 1).await?;
+                assert!(held.is_empty(), "parked caller received private speech");
+
+                commands
+                    .send(Command::Conference { id: a, other: b })
+                    .await?;
+                expect_state(events, a, State::Conferenced).await?;
+                expect_state(events, b, State::Conferenced).await?;
+                check_mix(&bob, &carol, &pcm_a, &pcm_b).await?;
+
+                bob.hangup().await?;
+                expect_state(events, a, State::Disconnected).await?;
+                expect_state(events, b, State::Connected).await?;
+                check_private(&carol, &pcm_b, 2).await?;
+                commands.send(Command::Drop { id: b }).await?;
+                expect_state(events, b, State::Disconnected).await?;
+                carol.ended().await;
+                Ok(())
+            },
+        )
+        .await
+    }
+}
+
 async fn answer_call(
     caller: &SipClient,
     number: &str,
+    codec: AudioCodec,
     commands: &mpsc::Sender<Command>,
     observed: &mut broadcast::Receiver<Event>,
     previous: Option<u32>,
 ) -> Result<(Call, u32)> {
-    let media = caller.create_media(&[], &[AudioCodec::Pcma]).await?;
+    let media = caller.create_media(&[], &[codec]).await?;
     let answer = async {
         let offer = observed.recv().await?;
         assert_eq!(offer.state, State::Offering);
@@ -2060,7 +2347,11 @@ async fn classic_sip_tls_call_carries_g722_and_dtmf_over_srtp() -> Result<()> {
 }
 
 #[cfg(feature = "classic-sip")]
-async fn call_waiting_proxy(listener: TcpListener, acceptor: TlsAcceptor) -> Result<[u32; 3]> {
+async fn call_waiting_proxy(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    expected_changes: &'static [(usize, bool)],
+) -> Result<[u32; 3]> {
     let (to_alice, alice_rx) = mpsc::channel(16);
     let (from_alice, mut outgoing) = mpsc::channel(16);
     let (to_bob, bob_rx) = mpsc::channel(16);
@@ -2125,11 +2416,7 @@ async fn call_waiting_proxy(listener: TcpListener, acceptor: TlsAcceptor) -> Res
         }
         let _ = target.send(message).await;
     }
-    // Auto-hold Bob, swap from Carol to Bob, then hold and retrieve Bob.
-    assert_eq!(
-        changes,
-        [(0, true), (1, true), (0, false), (0, true), (0, false)]
-    );
+    assert_eq!(changes, expected_changes);
     let mut registrations = [0; 3];
     for (count, peer) in registrations.iter_mut().zip(peers) {
         *count = peer.await??;

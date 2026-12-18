@@ -16,9 +16,10 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::media::Media;
+use crate::media::{Conference, Media};
 use crate::sip::{MAX_CALLS, OfferedCall, SipClient};
 
+mod conference;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -49,6 +50,15 @@ pub enum Command {
     Swap {
         id: u32,
     },
+    /// Locally bridge the connected call and the held call, in either order.
+    Conference {
+        id: u32,
+        other: u32,
+    },
+    /// End the bridge, placing this participant on hold.
+    Split {
+        id: u32,
+    },
     /// Transfer the specified dialog to a number in the registered SIP domain.
     BlindTransfer {
         id: u32,
@@ -68,6 +78,7 @@ pub enum State {
     Offering,
     Connected,
     Held,
+    Conferenced,
     Disconnected,
 }
 
@@ -88,6 +99,8 @@ pub enum LocalCommand {
     Hold,
     Resume,
     Swap,
+    Conference,
+    HangupConference,
     BlindTransfer(String),
     Calls,
     Addressed(Command),
@@ -203,6 +216,8 @@ impl CallService {
 
     /// Open the application's media endpoints once per connected dialog.
     /// The returned driver keeps running on hold, with its media gated.
+    /// For local conferences use Media::open_pcm on both calls. A device
+    /// driver follows Media::subscribe_device to share a single headset.
     pub async fn run<F>(
         self,
         client: SipClient,
@@ -281,6 +296,7 @@ impl CallService {
             .then(|| client.restrict_to_one_call())
             .transpose()?;
         let mut controller = Controller {
+            conference: Conference::default(),
             calls: BTreeMap::new(),
             transition: None,
             reply: None,
@@ -360,6 +376,7 @@ impl CallService {
         }
         while workers.next().await.is_some() {}
         controller.abort_transition();
+        controller.conference.clear();
         while let Some(&id) = controller.calls.keys().next() {
             controller.remove(id);
         }
@@ -388,6 +405,7 @@ enum Start {
 
 struct Job {
     id: u32,
+    conference: Conference,
     start: Start,
     actions: mpsc::Receiver<Action>,
     stop: CancellationToken,
@@ -414,6 +432,17 @@ enum Transition {
         target: u32,
         previous: Option<u32>,
     },
+    Joining {
+        active: u32,
+        held: u32,
+    },
+    Splitting {
+        held: u32,
+        other: u32,
+    },
+    Reholding {
+        held: u32,
+    },
     Preparing {
         original: u32,
         consultation: u32,
@@ -425,6 +454,7 @@ enum Transition {
 }
 
 struct Controller<'a> {
+    conference: Conference,
     calls: BTreeMap<u32, Slot>,
     transition: Option<Transition>,
     reply: Option<oneshot::Sender<bool>>,
@@ -491,6 +521,7 @@ impl Controller<'_> {
         self.publish(event);
         Job {
             id,
+            conference: self.conference.clone(),
             start,
             actions,
             stop,
@@ -571,6 +602,24 @@ impl Controller<'_> {
                     FIRST_LOCAL_ID
                 };
                 Command::Dial { id, number }
+            }
+            LocalCommand::Conference => Command::Conference {
+                id: self.unique(Some(State::Connected))?,
+                other: self.unique(Some(State::Held))?,
+            },
+            LocalCommand::HangupConference => {
+                ensure!(
+                    self.calls.len() == 2
+                        && self
+                            .calls
+                            .values()
+                            .all(|slot| slot.event.state == State::Conferenced),
+                    "No active conference."
+                );
+                for slot in self.calls.values() {
+                    slot.stop.cancel();
+                }
+                return Ok(None);
             }
             LocalCommand::BlindTransfer(number) => Command::BlindTransfer {
                 id: self.unique(Some(State::Connected))?,
@@ -656,6 +705,14 @@ impl Controller<'_> {
         );
         let active = self.connected();
         match cmd {
+            Command::Conference { id, other } => {
+                self.begin_conference(id, other)?;
+                return Ok(None);
+            }
+            Command::Split { id } => {
+                self.begin_split(id)?;
+                return Ok(None);
+            }
             Command::BlindTransfer { id, number } => {
                 ensure!(
                     !self.dial_host.is_empty(),
@@ -863,6 +920,9 @@ impl Controller<'_> {
             Update::Ringback => self.state(id, State::Ringback),
             Update::TransferTarget(target) => self.prepared(id, target),
             Update::TransferResult(result) => self.transferred(id, result),
+            Update::HoldResult(held, result) if self.changing_conference() => {
+                self.conference_hold_result(id, held, result);
+            }
             Update::Connected | Update::HoldResult(false, Ok(())) => {
                 self.transition = None;
                 self.state(id, State::Connected);
@@ -903,6 +963,7 @@ impl Controller<'_> {
                     (self.notify)(Notification::CallError { id, error });
                 }
                 self.remove(id);
+                self.conference_leg_ended(id);
                 match &mut self.transition {
                     Some(Transition::Preparing {
                         original,

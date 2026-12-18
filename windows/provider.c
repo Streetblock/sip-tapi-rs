@@ -18,22 +18,29 @@
 #define MAX_FRAME 256u
 #define CALL_SLOTS 16u /* Also retain idle handles until TSPI_lineCloseCall. */
 #define CALL_LIMIT 2u
+/* A third TAPI appearance is the local conference parent. Its ID is outside
+ * the ranges allocated to real dialogs and never travels over the pipe. */
+#define CONF_ID UINT32_C(0x3fffffff)
+#define PARTIES 3u
 #define OP_TIMEOUT_MS 120000u
 #define INBOUND_BIT UINT32_C(0x80000000)
 #define CALL_STATES (LINECALLSTATE_IDLE | LINECALLSTATE_OFFERING | LINECALLSTATE_DIALING | \
                      LINECALLSTATE_RINGBACK | LINECALLSTATE_CONNECTED | LINECALLSTATE_DISCONNECTED | \
-                     LINECALLSTATE_DIALTONE | LINECALLSTATE_ONHOLD | LINECALLSTATE_ONHOLDPENDTRANSFER)
+                     LINECALLSTATE_DIALTONE | LINECALLSTATE_ONHOLD | LINECALLSTATE_ONHOLDPENDTRANSFER | \
+                     LINECALLSTATE_CONFERENCED | LINECALLSTATE_ONHOLDPENDCONF)
 #define CALL_FEATURES (LINECALLFEATURE_ANSWER | LINECALLFEATURE_DROP | LINECALLFEATURE_HOLD | \
                        LINECALLFEATURE_UNHOLD | LINECALLFEATURE_SWAPHOLD | LINECALLFEATURE_DIAL | \
                        LINECALLFEATURE_BLINDTRANSFER | LINECALLFEATURE_SETUPTRANSFER | \
-                       LINECALLFEATURE_COMPLETETRANSF)
+                       LINECALLFEATURE_COMPLETETRANSF | LINECALLFEATURE_SETUPCONF | \
+                       LINECALLFEATURE_ADDTOCONF | LINECALLFEATURE_REMOVEFROMCONF)
+#define TRANSFER_FEATURES (LINECALLFEATURE2_TRANSFERNORM | LINECALLFEATURE2_TRANSFERCONF)
 #define LINE_STATES (LINEDEVSTATE_CONNECTED | LINEDEVSTATE_DISCONNECTED | LINEDEVSTATE_INSERVICE | \
                      LINEDEVSTATE_OUTOFSERVICE | LINEDEVSTATE_NUMCALLS)
 
 #ifdef SIP_TAPI_TEST_PIPE
 static const WCHAR pipe_name[] = L"\\\\.\\pipe\\Streetblock.SipTapi.test";
 #else
-static const WCHAR pipe_name[] = L"\\\\.\\pipe\\Streetblock.SipTapi.v2";
+static const WCHAR pipe_name[] = L"\\\\.\\pipe\\Streetblock.SipTapi.v3";
 #endif
 static const WCHAR provider_name[] = L"Streetblock SIP TAPI";
 static const WCHAR line_name[] = L"Streetblock SIP";
@@ -54,13 +61,17 @@ typedef struct {
     ULONGLONG drop_started;
     HDRVCALL related;
     BOOL consultation;
+    BOOL joining;
     DWORD last_features;
     char number[MAX_FRAME];
 } Call;
 
 /* The SIP controller serializes changes to audio focus and transfers. A
  * separate serial keeps late results from completing a reused TAPI request. */
-typedef enum { NONE, CONTROL, SETUP, TRANSFER, CANCEL_CONSULT } Operation;
+typedef enum {
+    NONE, CONTROL, SETUP, TRANSFER, CANCEL_CONSULT,
+    SETUP_CONF, MERGE_CONF, ADD_CONF, SPLIT_CONF
+} Operation;
 typedef struct {
     Operation operation;
     uint32_t serial;
@@ -149,6 +160,12 @@ static BOOL live(const Call *call)
            call->state != LINECALLSTATE_DISCONNECTED;
 }
 
+static Call *conference_parent(void)
+{
+    Call *parent = find_wire_id(CONF_ID);
+    return parent && parent->state != LINECALLSTATE_DISCONNECTED ? parent : NULL;
+}
+
 static BOOL held(const Call *call)
 {
     return call && (call->state == LINECALLSTATE_ONHOLD ||
@@ -166,12 +183,14 @@ static Counts counts(void)
         const Call *call = &provider.calls[i];
         if (!call->handle || call->state == LINECALLSTATE_IDLE)
             continue;
-        ++result.reserved;
+        if (call->wire_id != CONF_ID)
+            ++result.reserved;
         if (!call->state) /* Unconfirmed consultation handle. */
             continue;
         if (call->state == LINECALLSTATE_ONHOLD)
             ++result.held;
-        else if (call->state == LINECALLSTATE_ONHOLDPENDTRANSFER)
+        else if (call->state == LINECALLSTATE_ONHOLDPENDTRANSFER ||
+                 call->state == LINECALLSTATE_ONHOLDPENDCONF)
             ++result.pending;
         else
             ++result.active;
@@ -179,11 +198,11 @@ static Counts counts(void)
     return result;
 }
 
-static const Call *other_call(const Call *call)
+static Call *other_call(const Call *call)
 {
     for (size_t i = 0; i < CALL_SLOTS; ++i) {
-        const Call *other = &provider.calls[i];
-        if (other != call && live(other))
+        Call *other = &provider.calls[i];
+        if (other != call && other->wire_id != CONF_ID && live(other))
             return other;
     }
     return NULL;
@@ -197,7 +216,8 @@ static BOOL pipe_connected(void)
 static BOOL can_dial(void)
 {
     const Call *first = other_call(NULL);
-    return provider.ready && !provider.pending.operation && counts().reserved < CALL_LIMIT &&
+    return provider.ready && !provider.pending.operation && !conference_parent() &&
+           counts().reserved < CALL_LIMIT &&
            (!first || (!first->dropping &&
                        (first->state == LINECALLSTATE_CONNECTED || first->state == LINECALLSTATE_ONHOLD)));
 }
@@ -210,6 +230,25 @@ static DWORD features(const Call *call)
     const Call *other = other_call(call);
     if (provider.pending.operation || (other && other->dropping))
         return flags;
+    const Call *parent = conference_parent();
+    if (live(parent)) {
+        if (parent->dropping)
+            return 0;
+        if (parent->state == LINECALLSTATE_ONHOLDPENDCONF) {
+            const Call *consult = find_call(parent->related);
+            if (call == parent && live(consult) && !consult->dropping)
+                flags |= LINECALLFEATURE_UNHOLD;
+            if (call == consult && call->state == LINECALLSTATE_DIALTONE)
+                flags |= LINECALLFEATURE_DIAL;
+            if ((call == parent || call == consult) && live(consult) &&
+                !consult->dropping && consult->state == LINECALLSTATE_CONNECTED)
+                flags |= LINECALLFEATURE_ADDTOCONF;
+        } else if (call->state == LINECALLSTATE_CONFERENCED && other &&
+                   other->state == LINECALLSTATE_CONFERENCED) {
+            flags |= LINECALLFEATURE_REMOVEFROMCONF;
+        }
+        return flags;
+    }
     if (call->state == LINECALLSTATE_OFFERING) {
         if (!other || held(other) || other->state == LINECALLSTATE_CONNECTED ||
             other->state == LINECALLSTATE_OFFERING)
@@ -230,7 +269,7 @@ static DWORD features(const Call *call)
             if (!other || other->state == LINECALLSTATE_OFFERING)
                 flags |= LINECALLFEATURE_HOLD;
             if (!other && can_dial())
-                flags |= LINECALLFEATURE_SETUPTRANSFER;
+                flags |= LINECALLFEATURE_SETUPTRANSFER | LINECALLFEATURE_SETUPCONF;
         } else if (!other || other->state == LINECALLSTATE_OFFERING ||
                    call->state == LINECALLSTATE_ONHOLDPENDTRANSFER ||
                    held(other)) {
@@ -243,7 +282,7 @@ static DWORD features(const Call *call)
 static uint32_t outbound_id(void)
 {
     do {
-        if (++provider.next_wire_id == UINT32_C(0x40000000)) /* CLI IDs start here. */
+        if (++provider.next_wire_id == CONF_ID)
             provider.next_wire_id = 1;
     } while (find_wire_id(provider.next_wire_id));
     return provider.next_wire_id;
@@ -296,7 +335,13 @@ static DWORD state_mode(const Call *call)
 static void notify_call_state(Call *call)
 {
     if (provider.event && call->tapi_handle) {
-        DWORD mode = state_mode(call);
+        DWORD_PTR mode = state_mode(call);
+        if (call->state == LINECALLSTATE_CONFERENCED) {
+            const Call *parent = conference_parent();
+            if (!live(parent) || !parent->tapi_handle)
+                return;
+            mode = (DWORD_PTR)parent->tapi_handle;
+        }
         call->last_features = features(call);
         provider.event(provider.tapi_line, call->tapi_handle, LINE_CALLSTATE, call->state, mode,
                        LINEMEDIAMODE_INTERACTIVEVOICE);
@@ -420,6 +465,88 @@ static LONG begin_request(Operation operation, DRV_REQUESTID request, const char
     return (LONG)request;
 }
 
+/* The conference appearance has no SIP dialog. TAPI supplies its handle
+ * for application requests. A CLI join or a fresh snapshot uses LINE_NEWCALL. */
+static Call *adopt_call(Call *call)
+{
+    HDRVCALL handle = call->handle;
+    HTAPICALL tapi_handle = NULL;
+    provider.event(provider.tapi_line, NULL, LINE_NEWCALL, (DWORD_PTR)handle,
+                   (DWORD_PTR)&tapi_handle, 0);
+    call = find_call(handle);
+    if (call) {
+        if (!tapi_handle) {
+            ZeroMemory(call, sizeof(*call));
+            return NULL;
+        }
+        call->tapi_handle = tapi_handle;
+    }
+    return call;
+}
+
+static void show_conference(Call *first, Call *second, Call *parent)
+{
+    if (!live(first) || !live(second) || !parent || parent->dropping)
+        return;
+
+    HDRVCALL members[] = { first->handle, second->handle };
+    first->joining = second->joining = FALSE;
+    first->related = second->related = parent->related = NULL;
+    first->consultation = second->consultation = FALSE;
+    set_call_state(first, LINECALLSTATE_CONFERENCED);
+    set_call_state(second, LINECALLSTATE_CONFERENCED);
+    change_call_state(parent, LINECALLSTATE_CONNECTED);
+    for (size_t i = 0; i < ARRAYSIZE(members); ++i) {
+        Call *member = find_call(members[i]);
+        if (live(member)) {
+            notify_call_state(member);
+            call_info(find_call(members[i]), LINECALLINFOSTATE_RELATEDCALLID);
+        }
+    }
+}
+
+static void mark_conferenced(Call *call)
+{
+    /* A closed handle stays in the wire table until DISCONNECTED. Late
+     * events for it must not allocate a new conference appearance. */
+    if (!live(call) || call->retired || call->dropping)
+        return;
+    call->joining = TRUE;
+    if (provider.pending.operation == MERGE_CONF || provider.pending.operation == ADD_CONF)
+        return; /* Both state frames precede the matching RESULT. */
+    Call *other = other_call(call);
+    if (!other || !other->joining || other->retired || other->dropping)
+        return;
+    HDRVCALL first = call->handle, second = other->handle;
+    Call *parent = conference_parent();
+    if (!parent) {
+        parent = new_call(CONF_ID, "");
+        if (!parent || !provider.event || !(parent = adopt_call(parent))) {
+            /* No handle for the reported bridge. Reconnect for a snapshot
+             * instead of presenting it as two private calls. */
+            close_pipe();
+            return;
+        }
+    }
+    show_conference(find_call(first), find_call(second), parent);
+}
+
+/* Both dialogs independently report their actual post-conference states.
+ * A dropped parent stays alive until both dialogs have finished. */
+static void retire_empty_conference(void)
+{
+    Call *parent = conference_parent();
+    if (!live(parent))
+        return;
+    for (size_t i = 0; i < CALL_SLOTS; ++i) {
+        Call *member = &provider.calls[i];
+        if (member != parent && live(member) &&
+            (parent->dropping || member->state == LINECALLSTATE_CONFERENCED))
+            return;
+    }
+    disconnect_call(parent, LINEDISCONNECTMODE_UNKNOWN);
+}
+
 static void finish_request(BOOL success)
 {
     Pending pending = provider.pending;
@@ -428,17 +555,35 @@ static void finish_request(BOOL success)
     ZeroMemory(&provider.pending, sizeof(provider.pending));
     Call *call = find_call(pending.call);
     Call *other = find_call(pending.other);
-    if (pending.operation == SETUP) {
-        success = success && held(call) && !call->dropping && other && !other->state;
+    Call *parent = conference_parent();
+    HDRVCALL parent_handle = parent ? parent->handle : NULL;
+    BOOL setup = pending.operation == SETUP || pending.operation == SETUP_CONF;
+    BOOL joining = pending.operation == MERGE_CONF || pending.operation == ADD_CONF;
+    if (setup) {
+        success = success && held(call) && !call->dropping && other && !other->state &&
+                  (pending.operation != SETUP_CONF || (parent && !parent->state));
         if (success) {
             call->related = other->handle;
             call->consultation = FALSE;
             other->related = call->handle;
             other->consultation = TRUE;
-            set_call_state(call, LINECALLSTATE_ONHOLDPENDTRANSFER);
-        } else if (other) {
-            ZeroMemory(other, sizeof(*other));
+            if (pending.operation == SETUP_CONF)
+                parent->related = other->handle;
+            else
+                set_call_state(call, LINECALLSTATE_ONHOLDPENDTRANSFER);
+        } else {
+            if (other)
+                ZeroMemory(other, sizeof(*other));
+            if (pending.operation == SETUP_CONF && parent && !parent->state)
+                ZeroMemory(parent, sizeof(*parent));
         }
+    } else if (joining) {
+        success = success && live(call) && live(other) && parent && !parent->dropping &&
+                  call->joining && other->joining && !call->dropping && !other->dropping;
+        if (!success && pending.operation == MERGE_CONF && parent && !parent->state)
+            ZeroMemory(parent, sizeof(*parent));
+    } else if (pending.operation == SPLIT_CONF) {
+        success = success && held(call) && live(other) && other->state == LINECALLSTATE_CONNECTED;
     } else if (pending.operation == TRANSFER && success) {
         /* Either BYE may precede the result. Never resume the other party. */
         if (live(call))
@@ -465,13 +610,30 @@ static void finish_request(BOOL success)
         if (live(other) && other->transfer_ended)
             end_call(other);
     }
-    if (pending.operation == SETUP && success) {
-        /* TSPI forbids events or counts for this leg before completion. */
+    if (joining && success) {
+        show_conference(find_call(pending.call), find_call(pending.other), find_call(parent_handle));
+    } else if (joining && provider.line && pipe_connected()) {
+        /* A concurrent console join may have won the race. Its state
+         * frames remain authoritative even when our request failed. Use
+         * LINE_NEWCALL instead of exposing a rejected merge handle. */
+        call = find_call(pending.call);
+        if (call && call->joining)
+            mark_conferenced(call);
+    }
+    if (setup && success) {
+        /* TSPI forbids events or counts for new handles before completion. */
+        if (pending.operation == SETUP_CONF) {
+            parent = find_call(parent_handle);
+            if (parent)
+                change_call_state(parent, LINECALLSTATE_ONHOLDPENDCONF);
+        }
         other = find_call(pending.other);
         if (other && !other->state)
             change_call_state(other, LINECALLSTATE_DIALTONE);
         call = find_call(pending.call);
         if (live(call)) {
+            if (pending.operation == SETUP_CONF && live(conference_parent()))
+                set_call_state(call, LINECALLSTATE_CONFERENCED);
             notify_call_state(call);
             call_info(find_call(pending.call), LINECALLINFOSTATE_RELATEDCALLID);
         }
@@ -487,6 +649,10 @@ static void end_call(Call *call)
     HDRVCALL related = call->related;
     BOOL consultation = call->consultation;
     Call *peer = find_call(related);
+    Call *parent = conference_parent();
+    if (consultation && live(parent) && parent->state == LINECALLSTATE_ONHOLDPENDCONF &&
+        live(peer) && peer->state == LINECALLSTATE_CONFERENCED)
+        set_call_state(peer, LINECALLSTATE_ONHOLD); /* Held during conference setup. */
     if (peer) {
         peer->related = NULL;
         peer->consultation = FALSE;
@@ -523,7 +689,32 @@ static void end_call(Call *call)
             call_info(find_call(related), LINECALLINFOSTATE_RELATEDCALLID);
         }
     }
+    retire_empty_conference();
     refresh_features();
+}
+
+/* Never send the synthetic parent ID to SIP. With CONFDROP, closing or
+ * dropping the parent ends both dialogs, even during consultation setup. */
+static LONG drop_conference(Call *parent, DRV_REQUESTID request)
+{
+    parent->dropping = TRUE;
+    for (size_t i = 0; i < CALL_SLOTS; ++i) {
+        Call *member = &provider.calls[i];
+        if (member == parent || !live(member) || member->dropping)
+            continue;
+        member->dropping = TRUE;
+        if (member->state != LINECALLSTATE_DIALTONE &&
+            !send_command(0, "DROP", member->wire_id, NULL))
+            return LINEERR_RESOURCEUNAVAIL;
+    }
+    parent->drop_request = request;
+    parent->drop_started = GetTickCount64();
+    Call *consult = find_call(parent->related);
+    if (consult && consult->state == LINECALLSTATE_DIALTONE)
+        end_call(consult);
+    retire_empty_conference();
+    refresh_features();
+    return (LONG)request;
 }
 
 static BOOL parse_id(const char *text, uint32_t *id)
@@ -589,6 +780,8 @@ static DWORD decode_state(const char *text)
         return LINECALLSTATE_RINGBACK;
     if (strcmp(text, "HELD") == 0)
         return LINECALLSTATE_ONHOLD;
+    if (strcmp(text, "CONFERENCED") == 0)
+        return LINECALLSTATE_CONFERENCED;
     if (strcmp(text, "CONNECTED") == 0)
         return LINECALLSTATE_CONNECTED;
     if (strcmp(text, "DISCONNECTED") == 0)
@@ -633,7 +826,8 @@ static void process_frame(char *frame)
 
     uint32_t wire_id;
     DWORD state = decode_state(state_text);
-    if (!state || !parse_id(id_text, &wire_id) || (*number && !valid_number(number)))
+    if (!state || !parse_id(id_text, &wire_id) || wire_id == CONF_ID ||
+        (*number && !valid_number(number)))
         return;
 
     Call *call = find_wire_id(wire_id);
@@ -651,21 +845,17 @@ static void process_frame(char *frame)
         }
 
         HDRVCALL handle = call->handle;
-        HTAPICALL tapi_handle = NULL;
         set_call_state(call, state);
-        provider.event(provider.tapi_line, NULL, LINE_NEWCALL, (DWORD_PTR)handle,
-                       (DWORD_PTR)&tapi_handle, 0);
-        call = find_call(handle);
-        if (!call)
-            return;
-        if (!tapi_handle) {
-            ZeroMemory(call, sizeof(*call));
+        call = adopt_call(call);
+        if (!call) {
             if (state == LINECALLSTATE_OFFERING)
                 send_command(0, "DROP", wire_id, NULL);
             return;
         }
-        call->tapi_handle = tapi_handle;
-        notify_call_state(call);
+        if (state == LINECALLSTATE_CONFERENCED)
+            mark_conferenced(call);
+        else
+            notify_call_state(call);
         call = find_call(handle);
         call_info(call, (wire_id & INBOUND_BIT) ? LINECALLINFOSTATE_CALLERID :
                                                    LINECALLINFOSTATE_CALLEDID);
@@ -676,7 +866,11 @@ static void process_frame(char *frame)
 
     if (!live(call))
         return;
-    if (state == LINECALLSTATE_DISCONNECTED) {
+    if (state == LINECALLSTATE_CONFERENCED) {
+        mark_conferenced(call);
+        notify_call_count();
+        refresh_features();
+    } else if (state == LINECALLSTATE_DISCONNECTED) {
         if (provider.pending.operation == TRANSFER &&
             (provider.pending.call == call->handle || provider.pending.other == call->handle)) {
             call->transfer_ended = TRUE;
@@ -687,9 +881,17 @@ static void process_frame(char *frame)
         }
     } else if (state == LINECALLSTATE_CONNECTED || state == LINECALLSTATE_ONHOLD ||
                (state == LINECALLSTATE_RINGBACK && call->state == LINECALLSTATE_DIALING)) {
-        if (state == LINECALLSTATE_ONHOLD && call->related && !call->consultation)
+        if (state == LINECALLSTATE_ONHOLD && call->related && !call->consultation &&
+            !conference_parent())
             state = LINECALLSTATE_ONHOLDPENDTRANSFER;
+        BOOL leaving = call->state == LINECALLSTATE_CONFERENCED;
+        HDRVCALL handle = call->handle;
+        call->joining = FALSE;
         change_call_state(call, state);
+        if (leaving) {
+            call_info(find_call(handle), LINECALLINFOSTATE_RELATEDCALLID);
+            retire_empty_conference();
+        }
         notify_call_count();
         refresh_features();
     }
@@ -896,7 +1098,8 @@ EXPORT TSPI_lineClose(HDRVLINE line)
         finish_request(FALSE);
         for (size_t i = 0; i < CALL_SLOTS; ++i) {
             Call *call = &provider.calls[i];
-            if (live(call) && !call->dropping && call->state != LINECALLSTATE_DIALTONE)
+            if (live(call) && call->wire_id != CONF_ID && !call->dropping &&
+                call->state != LINECALLSTATE_DIALTONE)
                 send_command(0, "DROP", call->wire_id, NULL);
         }
         close_pipe();
@@ -926,12 +1129,17 @@ EXPORT TSPI_lineCloseCall(HDRVCALL handle)
             provider.completion(request, call->state == LINECALLSTATE_DISCONNECTED ?
                                 0 : (LONG)LINEERR_OPERATIONFAILED);
         }
-        if (provider.pending.call == handle || provider.pending.other == handle)
+        if (provider.pending.call == handle || provider.pending.other == handle ||
+            (call->wire_id == CONF_ID && live(call) &&
+             (provider.pending.operation == ADD_CONF || provider.pending.operation == SPLIT_CONF)))
             finish_request(FALSE);
         if (call->transfer_ended && live(call)) {
             end_call(call);
         } else if (!live(call)) {
             ZeroMemory(call, sizeof(*call));
+        } else if (call->wire_id == CONF_ID) {
+            if (!call->dropping)
+                drop_conference(call, 0);
         } else if (call->state == LINECALLSTATE_DIALTONE) {
             end_call(call);
         } else if (!call->dropping) {
@@ -1103,28 +1311,105 @@ EXPORT TSPI_lineBlindTransfer(DRV_REQUESTID request, HDRVCALL call, LPCWSTR dest
     return control_call(request, call, LINECALLFEATURE_BLINDTRANSFER, "BLIND", number);
 }
 
-EXPORT TSPI_lineSetupTransfer(DRV_REQUESTID request, HDRVCALL handle, HTAPICALL tapi_consult,
-                              LPHDRVCALL consult_handle, LPLINECALLPARAMS const params)
+static LONG setup_consultation(DRV_REQUESTID request, HDRVCALL handle, HTAPICALL tapi_consult,
+                               LPHDRVCALL consult_handle, LPLINECALLPARAMS const params,
+                               HTAPICALL tapi_parent, LPHDRVCALL parent_handle)
 {
+    if (!tapi_consult || !consult_handle)
+        return LINEERR_INVALCONSULTCALLHANDLE;
     LONG result = validate_params(params);
     if (result)
         return result;
     lock_provider();
     Call *call = find_call(handle);
-    result = check_feature(call, LINECALLFEATURE_SETUPTRANSFER);
+    result = check_feature(call, tapi_parent ? LINECALLFEATURE_SETUPCONF :
+                                              LINECALLFEATURE_SETUPTRANSFER);
     if (!result) {
         Call *consult = new_call(outbound_id(), "");
-        if (!consult) {
+        Call *parent = tapi_parent ? new_call(CONF_ID, "") : NULL;
+        if (!consult || (tapi_parent && !parent)) {
             result = LINEERR_RESOURCEUNAVAIL;
         } else {
             consult->tapi_handle = tapi_consult;
-            result = begin_request(SETUP, request, "HOLD", call, consult, NULL);
-            if (result < 0)
+            *consult_handle = consult->handle;
+            if (parent) {
+                parent->tapi_handle = tapi_parent;
+                *parent_handle = parent->handle;
+            }
+            result = begin_request(parent ? SETUP_CONF : SETUP, request, "HOLD",
+                                   call, consult, NULL);
+        }
+        if (result < 0) {
+            if (consult)
                 ZeroMemory(consult, sizeof(*consult));
-            else
-                *consult_handle = consult->handle;
+            if (parent)
+                ZeroMemory(parent, sizeof(*parent));
         }
     }
+    unlock_provider();
+    return result;
+}
+
+EXPORT TSPI_lineSetupTransfer(DRV_REQUESTID request, HDRVCALL handle, HTAPICALL tapi_consult,
+                              LPHDRVCALL consult_handle, LPLINECALLPARAMS const params)
+{
+    return setup_consultation(request, handle, tapi_consult, consult_handle, params, NULL, NULL);
+}
+
+EXPORT TSPI_lineSetupConference(DRV_REQUESTID request, HDRVCALL handle, HDRVLINE line,
+                                HTAPICALL tapi_parent, LPHDRVCALL parent_handle,
+                                HTAPICALL tapi_consult, LPHDRVCALL consult_handle,
+                                DWORD parties, LPLINECALLPARAMS const params)
+{
+    (void)line; /* This provider requires an existing call. */
+    if (!handle)
+        return LINEERR_INVALCALLHANDLE;
+    if (!tapi_parent || !parent_handle || parent_handle == consult_handle)
+        return LINEERR_INVALCONFCALLHANDLE;
+    if (parties > PARTIES)
+        return LINEERR_CONFERENCEFULL;
+    return setup_consultation(request, handle, tapi_consult, consult_handle, params,
+                              tapi_parent, parent_handle);
+}
+
+static LONG two_party_request(Operation op, DRV_REQUESTID request, Call *call, Call *consult)
+{
+    char id[16];
+    snprintf(id, sizeof(id), "%lu", (unsigned long)consult->wire_id);
+    return begin_request(op, request, op == TRANSFER ? "COMPLETE" : "CONFERENCE",
+                         call, consult, id);
+}
+
+EXPORT TSPI_lineAddToConference(DRV_REQUESTID request, HDRVCALL parent_handle,
+                                HDRVCALL consult_handle)
+{
+    lock_provider();
+    Call *parent = find_call(parent_handle);
+    Call *consult = find_call(consult_handle);
+    LONG result = LINEERR_INVALCONFCALLHANDLE;
+    if (parent && parent == conference_parent()) {
+        result = check_feature(parent, LINECALLFEATURE_ADDTOCONF);
+        if (!consult || !consult->tapi_handle || parent->related != consult_handle)
+            result = LINEERR_INVALCONSULTCALLHANDLE;
+        if (!result) {
+            Call *original = find_call(consult->related);
+            if (!live(original) || original->dropping || original->state != LINECALLSTATE_CONFERENCED)
+                result = LINEERR_INVALCALLSTATE;
+            else
+                result = two_party_request(ADD_CONF, request, original, consult);
+        }
+    }
+    unlock_provider();
+    return result;
+}
+
+EXPORT TSPI_lineRemoveFromConference(DRV_REQUESTID request, HDRVCALL handle)
+{
+    lock_provider();
+    Call *member = find_call(handle);
+    LONG result = check_feature(member, LINECALLFEATURE_REMOVEFROMCONF);
+    if (!result)
+        result = begin_request(SPLIT_CONF, request, "SPLIT", member, other_call(member), NULL);
     unlock_provider();
     return result;
 }
@@ -1160,10 +1445,10 @@ EXPORT TSPI_lineDial(DRV_REQUESTID request, HDRVCALL handle, LPCWSTR destination
 EXPORT TSPI_lineCompleteTransfer(DRV_REQUESTID request, HDRVCALL handle, HDRVCALL consult_handle,
                                  HTAPICALL conference, LPHDRVCALL conference_handle, DWORD mode)
 {
-    (void)conference;
-    (void)conference_handle;
-    if (mode != LINETRANSFERMODE_TRANSFER)
+    if (mode != LINETRANSFERMODE_TRANSFER && mode != LINETRANSFERMODE_CONFERENCE)
         return LINEERR_INVALTRANSFERMODE;
+    if (mode == LINETRANSFERMODE_CONFERENCE && (!conference || !conference_handle))
+        return LINEERR_INVALCONFCALLHANDLE;
     lock_provider();
     Call *call = find_call(handle);
     Call *consult = find_call(consult_handle);
@@ -1173,10 +1458,19 @@ EXPORT TSPI_lineCompleteTransfer(DRV_REQUESTID request, HDRVCALL handle, HDRVCAL
     else if (!result && (call == consult || other_call(call) != consult ||
                          call->consultation || (call->related && call->related != consult_handle)))
         result = LINEERR_INVALCALLSTATE;
-    if (!result) {
-        char id[16];
-        snprintf(id, sizeof(id), "%lu", (unsigned long)consult->wire_id);
-        result = begin_request(TRANSFER, request, "COMPLETE", call, consult, id);
+    if (!result && mode == LINETRANSFERMODE_CONFERENCE) {
+        Call *parent = new_call(CONF_ID, "");
+        if (!parent) {
+            result = LINEERR_RESOURCEUNAVAIL;
+        } else {
+            parent->tapi_handle = conference;
+            *conference_handle = parent->handle;
+            result = two_party_request(MERGE_CONF, request, call, consult);
+            if (result < 0)
+                ZeroMemory(parent, sizeof(*parent));
+        }
+    } else if (!result) {
+        result = two_party_request(TRANSFER, request, call, consult);
     }
     unlock_provider();
     return result;
@@ -1190,7 +1484,9 @@ EXPORT TSPI_lineDrop(DRV_REQUESTID request, HDRVCALL handle, LPCSTR data, DWORD 
     lock_provider();
     Call *call = find_call(handle);
     LONG result = check_feature(call, LINECALLFEATURE_DROP);
-    if (!result) {
+    if (!result && call->wire_id == CONF_ID) {
+        result = drop_conference(call, request);
+    } else if (!result) {
         BOOL local = call->state == LINECALLSTATE_DIALTONE;
         if (local || send_command(0, "DROP", call->wire_id, NULL)) {
             call->dropping = TRUE;
@@ -1272,7 +1568,7 @@ EXPORT TSPI_lineGetDevCaps(DWORD device_id, DWORD version, DWORD extension,
         caps->dwBearerModes = LINEBEARERMODE_VOICE;
         caps->dwMediaModes = LINEMEDIAMODE_INTERACTIVEVOICE;
         caps->dwDevCapFlags = LINEDEVCAPFLAGS_CLOSEDROP;
-        caps->dwMaxNumActiveCalls = CALL_LIMIT;
+        caps->dwMaxNumActiveCalls = PARTIES;
         caps->dwAnswerMode = LINEANSWERMODE_NONE;
         caps->dwRingModes = 1;
         caps->dwLineStates = LINE_STATES;
@@ -1310,14 +1606,18 @@ EXPORT TSPI_lineGetAddressCaps(DWORD device_id, DWORD address_id, DWORD version,
         caps->dwCalledIDFlags = LINECALLPARTYID_ADDRESS | LINECALLPARTYID_UNAVAIL;
         caps->dwCallStates = CALL_STATES;
         caps->dwDisconnectModes = LINEDISCONNECTMODE_UNKNOWN | LINEDISCONNECTMODE_UNAVAIL;
-        caps->dwMaxNumActiveCalls = CALL_LIMIT;
-        caps->dwAddrCapFlags = LINEADDRCAPFLAGS_DIALED | LINEADDRCAPFLAGS_AUTORECONNECT;
+        caps->dwMaxNumActiveCalls = PARTIES;
+        caps->dwAddrCapFlags = LINEADDRCAPFLAGS_DIALED | LINEADDRCAPFLAGS_AUTORECONNECT |
+                               LINEADDRCAPFLAGS_CONFDROP;
+        caps->dwMaxNumConference = caps->dwMaxNumTransConf = PARTIES;
+        caps->dwRemoveFromConfCaps = LINEREMOVEFROMCONF_ANY;
+        caps->dwRemoveFromConfState = LINECALLSTATE_ONHOLD;
         caps->dwMaxNumOnHoldCalls = CALL_LIMIT;
         caps->dwMaxNumOnHoldPendingCalls = 1;
         caps->dwDialToneModes = LINEDIALTONEMODE_NORMAL;
-        caps->dwTransferModes = LINETRANSFERMODE_TRANSFER;
+        caps->dwTransferModes = LINETRANSFERMODE_TRANSFER | LINETRANSFERMODE_CONFERENCE;
         caps->dwCallFeatures = CALL_FEATURES;
-        caps->dwCallFeatures2 = LINECALLFEATURE2_TRANSFERNORM;
+        caps->dwCallFeatures2 = TRANSFER_FEATURES;
         caps->dwAddressFeatures = LINEADDRFEATURE_MAKECALL;
         caps->dwAvailableMediaModes = LINEMEDIAMODE_INTERACTIVEVOICE;
     }
@@ -1426,9 +1726,11 @@ EXPORT TSPI_lineGetCallInfo(HDRVCALL handle, LPLINECALLINFO info)
         info->dwCallStates |= CALL_STATES;
         info->dwAppSpecific = call->app_specific;
         info->dwCallID = call->wire_id;
-        Call *peer = find_call(call->related);
+        Call *peer = call->state == LINECALLSTATE_CONFERENCED ?
+                     conference_parent() : find_call(call->related);
         info->dwRelatedCallID = peer ? peer->wire_id : 0;
-        info->dwOrigin = inbound ? LINECALLORIGIN_INBOUND : LINECALLORIGIN_OUTBOUND;
+        info->dwOrigin = call->wire_id == CONF_ID ? LINECALLORIGIN_CONFERENCE :
+                         (inbound ? LINECALLORIGIN_INBOUND : LINECALLORIGIN_OUTBOUND);
         info->dwReason = LINECALLREASON_DIRECT;
         DWORD party_id_flags = call->number[0] ? LINECALLPARTYID_ADDRESS : LINECALLPARTYID_UNAVAIL;
         info->dwCallerIDFlags = inbound ? party_id_flags : LINECALLPARTYID_UNAVAIL;
@@ -1464,7 +1766,7 @@ EXPORT TSPI_lineGetCallStatus(HDRVCALL handle, LPLINECALLSTATUS status)
         status->dwCallStateMode = state_mode(call);
         status->dwCallFeatures = features(call);
         status->dwCallFeatures2 = (status->dwCallFeatures & LINECALLFEATURE_COMPLETETRANSF)
-                                      ? LINECALLFEATURE2_TRANSFERNORM : 0;
+                                      ? TRANSFER_FEATURES : 0;
         status->tStateEntryTime = call->entered;
         status->dwDevSpecificSize = 0;
         status->dwDevSpecificOffset = 0;

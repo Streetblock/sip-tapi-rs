@@ -16,7 +16,7 @@ sip-tapi ───── SIP/WSS ───── SIP-Server
     └── Standardmikrofon und Standardlautsprecher
 ```
 
-Konsole und Windows-TAPI verwalten zwei Gespräche auf einer Leitung. Sie unterstützen Anklopfen, Halten, Makeln und Vermitteln mit oder ohne Rückfrage. Nur ein Gespräch nutzt jeweils das Headset. Konferenzen sind noch nicht möglich. Die TAPI-Anwendung erhält die Rufnummer zur Kontaktzuordnung, sofern der SIP-Server sie übermittelt. Der Client nimmt Gespräche manuell an und zeichnet keine Audiodaten auf. Die SIP- und Medienimplementierung stammt aus [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
+Konsole und Windows-TAPI verwalten zwei Gespräche auf einer Leitung. Sie unterstützen Anklopfen, Halten, Makeln und Vermitteln mit oder ohne Rückfrage. Eine lokale Dreierkonferenz verbindet dich über ein einziges Headset mit beiden Gegenstellen. Die TAPI-Anwendung erhält die Rufnummer zur Kontaktzuordnung, sofern der SIP-Server sie übermittelt. Der Client nimmt Gespräche manuell an und zeichnet keine Audiodaten auf. Die SIP- und Medienimplementierung stammt aus [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
 
 ## SIP-Konto konfigurieren
 
@@ -60,6 +60,9 @@ Wähle das Headset vor dem ersten Gespräch als Standardgerät für Ein- und Aus
 | `hold [ID]` | Das verbundene Gespräch halten. Mikrofon, Wiedergabe und Tastentöne für dieses Gespräch pausieren. |
 | `resume [ID]` | Ein gehaltenes Gespräch zurückholen, wenn das Headset frei ist. |
 | `swap [ID]` | Zum gehaltenen Gespräch wechseln. Die ID bezeichnet das Ziel. |
+| `conference [ID1 ID2]` | Das aktive und das gehaltene Gespräch mit dir zu einer Dreierkonferenz verbinden. |
+| `split ID` | Die Konferenz auflösen und die genannte Person halten. Du sprichst mit der anderen Person weiter. |
+| `hangup all` | Beide Gespräche einer laufenden Konferenz beenden. |
 | `blind NUMMER [ID]` | Direkt an eine Rufnummer der registrierten SIP-Domäne vermitteln. Ohne ID gilt das verbundene Gespräch. |
 | `complete ORIGINAL_ID RÜCKFRAGE_ID` | Beide Gesprächspartner nach Rückfrage miteinander verbinden. Ein Gespräch muss verbunden und das andere gehalten sein. |
 | `hangup [ID]` | Das ausgewählte Gespräch beenden oder einen klingelnden Anruf ablehnen. Ohne ID hat das aktive Gespräch Vorrang. |
@@ -67,6 +70,10 @@ Wähle das Headset vor dem ersten Gespräch als Standardgerät für Ein- und Aus
 Die eckigen Klammern kennzeichnen optionale IDs. Ist die Auswahl mehrdeutig, gib die ID aus `calls` an. Ein zweiter Anruf erscheint als `Offering` mit einem Signal im Terminal. Ein dritter Anruf erhält SIP 486. Ein wartender Anrufer hört das laufende Gespräch nicht.
 
 **Rückfrage ausprobieren.** Rufe eine Testnebenstelle an. Sobald `Connected` erscheint, wähle mit `dial` eine zweite Nebenstelle. Das erste Gespräch wechselt zu `Held`. Wechsle nach der Annahme mit `swap` zwischen beiden. Nach `hangup` bleibt das andere Gespräch gehalten, bis du `resume` eingibst. Scheitert der Aufbau der Rückfrage, versucht der Client das automatisch gehaltene Gespräch wiederherzustellen. Ein zuvor manuell gehaltenes Gespräch bleibt gehalten.
+
+**Dreierkonferenz starten.** Wähle wie bei der Rückfrage zwei Gesprächspartner. Zeigt `calls` einmal `Connected` und einmal `Held`, gib `conference` ein. Sobald beide als `Conferenced` erscheinen, hört jeder die beiden anderen. Mit `split 7` hältst du die Person mit der ID 7. Mit `hangup 7` beendest du nur dieses Gespräch. Legt eine Person auf, läuft das andere Gespräch als Einzelgespräch weiter. Zum Senden von DTMF zuerst die Konferenz auflösen.
+
+Der Rechner mischt die Audiosignale lokal. Er bleibt während der Konferenz eingeschaltet und mit beiden Gegenstellen verbunden. Das SIP-Konto muss zwei Gespräche und Halten/Fortsetzen per Re-INVITE unterstützen. Ein Konferenzraum beim Anbieter und SIP REFER sind dafür entbehrlich.
 
 **Nach Rückfrage vermitteln.** Sobald die zweite Person abhebt, prüfe die IDs mit `calls`. Hat das ursprüngliche Gespräch die ID 7 und die Rückfrage die ID 9, gib `complete 7 9` ein. Warte auf `Transfer confirmed`. Scheitert die Vermittlung, zeigt `calls`, welche Gespräche du zurückholen kannst.
 
@@ -124,7 +131,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup-SipTapi.ps1
 
 Der Einrichter fordert Admin-Rechte für die Registrierung oder Aktualisierung des TAPI-Providers an. Die Sipgate-Daten fragt er im Benutzerkonto ab. Die Konfiguration liegt unter `%LOCALAPPDATA%\Streetblock\SipTapi\config.local.json`. Der Client speichert das SIP-Passwort als generischen Eintrag in der Windows-Anmeldeinformationsverwaltung und lädt es beim Start. Eine explizit gesetzte Umgebungsvariable `SIP_PASSWORD` hat Vorrang. [Windows-Anmeldeinformationen](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew)
 
-**Eine ältere Version aktualisieren.** Beende alle Gespräche, schließe Cobra und andere TAPI-Anwendungen und starte **Setup.cmd** aus dem neuen Paket. Client und Provider brauchen beide die neue Named Pipe v2. Das Setup vergleicht die Prüfsummen und behält beim Austausch der Datei in System32 die Registrierung bei. Bei einer Dateisperre oder mehrdeutiger Registrierung bricht es ab. Drücke bei den Fragen zu Konto und Passwort jeweils Enter, um Profil und Zugangsdaten zu behalten.
+**Eine ältere Version aktualisieren.** Beende alle Gespräche, schließe Cobra und andere TAPI-Anwendungen und starte **Setup.cmd** aus dem neuen Paket. Client und Provider brauchen beide die Named Pipe v3. Das Setup vergleicht die Prüfsummen und behält beim Austausch der Datei in System32 die Registrierung bei. Bei einer Dateisperre oder mehrdeutiger Registrierung bricht es ab. Drücke bei den Fragen zu Konto und Passwort jeweils Enter, um Profil und Zugangsdaten zu behalten.
 
 Für einen eigenen SIP/WSS-Anbieter gib bei der Ersteinrichtung dessen `wss://`-Adresse ein. Danach fragt das Setup nach der SIP-Adresse, dem optionalen Authentifizierungsnamen und dem optionalen Registrar. Der Endpunkt muss WebRTC-Medien mit ICE und DTLS-SRTP unterstützen.
 
@@ -148,6 +155,10 @@ $probe = "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe"
 | `& $probe swap ERSTE ZWEITE` | Erstes Gespräch halten, zweites aufbauen, zurückwechseln und beide beenden. |
 | `& $probe blind ERSTE ZWEITE` | Erstes Gespräch direkt zur zweiten Nummer vermitteln. |
 | `& $probe consult ERSTE ZWEITE` | Rückfrage aufbauen und sofort nach der Annahme vermitteln. |
+| `& $probe conference ERSTE ZWEITE` | Die Konferenz mit einer Rückfrage aufbauen, nach zehn Sekunden die zweite Person halten und beide Gespräche beenden. |
+| `& $probe merge ERSTE ZWEITE` | Zwei aufgebaute Gespräche zusammenführen und die gesamte Konferenz nach zehn Sekunden beenden. |
+
+Beide Konferenztests prüfen die Teilnehmerliste von Windows. Testet zu dritt, ob jeder die beiden anderen hört. Für den Test der Audiotrennung löst die Konferenz in Cobra auf und prüft, ob die gehaltene Person das Einzelgespräch nicht mehr hört.
 
 Der Live-Test dieser Funktionen unter Windows und in Cobra steht noch aus. Prüfe, welche Aktionen Cobra anbietet. Rufe während eines Gesprächs von einer zweiten Nebenstelle aus an und teste, ob der Anruf anklopft und die gehaltene Person das aktive Gespräch nicht hört.
 
@@ -201,7 +212,7 @@ cargo test --locked --features headset
 
 Die Loopback-Tests verwenden einen lokalen SIP/WSS-Server und temporäre Zertifikate. Sie benötigen kein SIP-Konto. Die Tests für den Audiopfad arbeiten mit synthetischen Samples.
 
-Mit `cargo test --locked --features headset,classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS und SRTP. Die Tests prüfen unter anderem Anklopfen, getrennte Audiowege, Makeln, abgelehnte Rückfragen und SIP-Rückmeldungen beim Vermitteln.
+Mit `cargo test --locked --features headset,classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS und SRTP. Die Tests prüfen unter anderem Anklopfen, getrennte Audiowege, Makeln, abgelehnte Rückfragen und SIP-Rückmeldungen beim Vermitteln. Der Konferenztest sendet unterschiedliche Töne über zwei verschlüsselte Verbindungen und prüft für jeden Teilnehmer, welche Töne ankommen. Er deckt auch das Trennen, erneute Verbinden und das Auflegen eines Teilnehmers ab.
 
 ## Lizenz
 

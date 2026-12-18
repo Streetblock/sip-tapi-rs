@@ -19,7 +19,7 @@ https://help.sipgate.de/cloud-telefonanlage/erste-schritte/alles-fur-den-start-m
 2. Streetblock SIP einrichten
 
 Für ein Update zuerst alle Gespräche beenden und Cobra sowie andere
-TAPI-Anwendungen schließen. Client und Provider brauchen beide Version 2
+TAPI-Anwendungen schließen. Client und Provider brauchen beide Version 3
 der lokalen Verbindung. Das Setup behält die Registrierung beim Update.
 Bei einer Dateisperre die TAPI-Anwendungen schließen und das Setup
 erneut ausführen.
@@ -45,12 +45,14 @@ In Cobra unter Telefonie die TAPI-Leitung „Streetblock SIP“ auswählen. Die
 Sipgate-Echonummer 10005 eignet sich für den ersten Audiotest. Danach einen
 Rückruf auf die für das Gerät eingerichtete Rufnummer annehmen.
 
-4. Zwei Gespräche und Vermitteln testen
+4. Zwei Gespräche, Vermitteln und Dreierkonferenzen testen
 
 Die Live-Abnahme unter Windows und in Cobra steht noch aus. Prüft in
-Cobra, welche Aktionen verfügbar sind. Die Anlage muss zwei Gespräche
-und Vermitteln unterstützen. Nur ein Gespräch nutzt das Headset.
-Konferenzen sind noch nicht möglich.
+Cobra, welche Aktionen verfügbar sind. Für eine Dreierkonferenz braucht
+ihr zwei gleichzeitige Gespräche und die Möglichkeit, ein Gespräch zu
+halten und zurückzuholen. Der Computer mischt die Stimmen lokal und
+muss während der Konferenz laufen. Vermitteln erfordert zusätzlich
+die Unterstützung der Telefonanlage für SIP REFER.
 
 Die folgenden Tests starten echte Anrufe und laufen automatisch ab.
 Mit freier Leitung in PowerShell einen Test auswählen. ERSTE und ZWEITE
@@ -61,9 +63,19 @@ $probe = "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe"
 & $probe swap ERSTE ZWEITE     # Zwischen zwei Gesprächen wechseln
 & $probe blind ERSTE ZWEITE    # Direkt vermitteln
 & $probe consult ERSTE ZWEITE  # Bei Annahme der Rückfrage vermitteln
+& $probe conference ERSTE ZWEITE  # Konferenz über Rückfrage aufbauen
+& $probe merge ERSTE ZWEITE       # Zwei Gespräche zusammenführen
 
 Die ersten beiden Tests legen selbst auf. Beim Vermitteln bleiben die
 beiden Gegenstellen nach erfolgreicher Übergabe miteinander verbunden.
+Die Konferenztests lassen euch zehn Sekunden Zeit für die Tonprobe und
+beenden dann beide Gespräche. Jeder sollte die beiden anderen hören.
+
+Für die Prüfung in Cobra ein Gespräch halten und die zweite Person
+anrufen. Sobald beide erreichbar sind, die Konferenzfunktion wählen,
+sofern Cobra sie anbietet. Beim Trennen darf die gehaltene Person das
+verbleibende Gespräch nicht mehr hören. Legt stattdessen eine Person
+auf, sollten die beiden anderen weiterreden können.
 
 Protokoll und Konfiguration
 

@@ -117,7 +117,7 @@ fn start_headset(media: &mut Media) -> Result<impl Future<Output = Result<()>> +
         },
         transmit,
     ) = media.open_pcm()?;
-    let mut hold = media.subscribe_hold();
+    let mut hold = media.subscribe_device();
     let mut initial = if hold.is_held() {
         None
     } else {
@@ -235,7 +235,7 @@ fn read_console() -> mpsc::Receiver<LocalCommand> {
     receiver
 }
 
-const COMMANDS: &str = "Commands: calls, dial NUMBER, answer [ID], hold [ID], resume [ID], swap [HELD_ID], blind NUMBER [ID], complete ORIGINAL_ID CONSULTATION_ID, hangup [ID], dtmf DIGITS, quit";
+const COMMANDS: &str = "Commands: calls, dial NUMBER, answer [ID], hold [ID], resume [ID], swap [HELD_ID], conference [ID1 ID2], split ID_TO_HOLD, hangup all, blind NUMBER [ID], complete ORIGINAL_ID CONSULTATION_ID, hangup [ID], dtmf DIGITS, quit";
 
 fn parse_console(line: &str) -> Option<LocalCommand> {
     let mut fields = line.split_whitespace();
@@ -246,6 +246,15 @@ fn parse_console(line: &str) -> Option<LocalCommand> {
     }
     let id = |text: &str| text.parse::<u32>().ok().filter(|value| *value != 0);
     match values {
+        (Some("conference"), None, None) => Some(LocalCommand::Conference),
+        (Some("conference"), Some(first), Some(second)) => {
+            let (id, other) = (id(first)?, id(second)?);
+            (id != other).then_some(LocalCommand::Addressed(Command::Conference { id, other }))
+        }
+        (Some("split"), Some(call), None) => {
+            Some(LocalCommand::Addressed(Command::Split { id: id(call)? }))
+        }
+        (Some("hangup"), Some("all"), None) => Some(LocalCommand::HangupConference),
         (Some("blind"), Some(number), None) if valid_number(number) => {
             Some(LocalCommand::BlindTransfer(number.to_owned()))
         }
@@ -307,6 +316,38 @@ fn valid_dtmf(digits: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conference_commands_are_explicit_about_members_and_the_held_party() {
+        assert_eq!(parse_console("conference"), Some(LocalCommand::Conference));
+        assert_eq!(
+            parse_console("conference 7 11"),
+            Some(LocalCommand::Addressed(Command::Conference {
+                id: 7,
+                other: 11
+            }))
+        );
+        assert_eq!(
+            parse_console("split 7"),
+            Some(LocalCommand::Addressed(Command::Split { id: 7 }))
+        );
+        assert_eq!(
+            parse_console("hangup all"),
+            Some(LocalCommand::HangupConference)
+        );
+        for invalid in [
+            "conference 1",
+            "conference 2 2",
+            "conference 0 2",
+            "conference 1 2 3",
+            "split",
+            "split 0",
+            "split 7 11",
+            "hangup all 12",
+        ] {
+            assert_eq!(parse_console(invalid), None);
+        }
+    }
 
     #[test]
     fn console_targets_calls_without_confusing_dtmf_and_ids() {

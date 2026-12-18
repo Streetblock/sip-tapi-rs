@@ -2,6 +2,7 @@ use super::*;
 
 fn controller() -> Controller<'static> {
     Controller {
+        conference: Conference::default(),
         calls: BTreeMap::new(),
         transition: None,
         reply: None,
@@ -379,5 +380,168 @@ fn bye_while_preparing_transfer_retrieves_the_remaining_held_call() -> Result<()
         assert_eq!(c.connected(), Some(other));
         assert!(held.actions.try_recv().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn conference_waits_for_resume_and_split_waits_for_hold() -> Result<()> {
+    for to_hold in [1, 2] {
+        let mut c = controller();
+        let _ports = c.conference.test_ports(1, 2);
+        let mut active = add(&mut c, 1, State::Connected);
+        let mut held = add(&mut c, 2, State::Held);
+        let mut events = c.events.subscribe();
+        let mut join = tracked(&mut c, Command::Conference { id: 2, other: 1 });
+        assert!(matches!(held.actions.try_recv()?, Action::SetHeld(false)));
+        assert!(active.actions.try_recv().is_err());
+        assert!(join.try_recv().is_err() && events.try_recv().is_err());
+        assert!(!tracked(&mut c, Command::Split { id: 2 }).try_recv()?);
+        assert!(request(&mut c, LocalCommand::HangupConference).is_err());
+        c.update(2, Update::HoldResult(false, Ok(())));
+        assert!(join.try_recv()?);
+        for id in [1, 2] {
+            let event = events.try_recv()?;
+            assert_eq!((event.id, event.state), (id, State::Conferenced));
+        }
+        assert!(c.snapshot().iter().all(|e| e.state == State::Conferenced));
+        for invalid in [
+            LocalCommand::Conference,
+            LocalCommand::Dtmf("1".into()),
+            LocalCommand::Hangup,
+            LocalCommand::Addressed(Command::CompleteTransfer {
+                id: 1,
+                consultation: 2,
+            }),
+            LocalCommand::Addressed(Command::BlindTransfer {
+                id: 2,
+                number: "123".into(),
+            }),
+            LocalCommand::Addressed(Command::Swap { id: 1 }),
+            LocalCommand::Addressed(Command::Hold { id: 2 }),
+            LocalCommand::Addressed(Command::Split { id: 3 }),
+        ] {
+            assert!(request(&mut c, invalid).is_err());
+        }
+
+        let target = if to_hold == 1 { &mut active } else { &mut held };
+        let mut split = tracked(&mut c, Command::Split { id: to_hold });
+        assert!(matches!(target.actions.try_recv()?, Action::SetHeld(true)));
+        assert!(split.try_recv().is_err() && events.try_recv().is_err());
+        c.update(to_hold, Update::HoldResult(true, Ok(())));
+        assert!(split.try_recv()?);
+        let event = events.try_recv()?;
+        assert_eq!((event.id, event.state), (to_hold, State::Held));
+        let event = events.try_recv()?;
+        assert_eq!((event.id, event.state), (3 - to_hold, State::Connected));
+        assert!(c.transition.is_none());
+        request(&mut c, LocalCommand::Conference)?;
+        c.update(to_hold, Update::HoldResult(false, Ok(())));
+        request(&mut c, LocalCommand::HangupConference)?;
+        assert!(active.stop.is_cancelled() && held.stop.is_cancelled());
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_conference_operations_preserve_the_previous_routing() -> Result<()> {
+    let mut c = controller();
+    let _a = add(&mut c, 10, State::Connected);
+    let mut b = add(&mut c, 20, State::Held);
+    let cmd = Command::Conference { id: 10, other: 20 };
+    // A caller using a custom audio factory might not provide PCM endpoints.
+    assert!(!tracked(&mut c, cmd.clone()).try_recv()?);
+    assert!(b.actions.try_recv().is_err());
+    let _ports = c.conference.test_ports(10, 20);
+    assert!(!tracked(&mut c, Command::Conference { id: 10, other: 10 }).try_recv()?);
+    assert!(!tracked(&mut c, Command::Conference { id: 10, other: 30 }).try_recv()?);
+    let mut failed = tracked(&mut c, cmd.clone());
+    c.update(20, Update::HoldResult(false, Err(anyhow!("488"))));
+    assert!(!failed.try_recv()?);
+    assert_eq!(c.connected(), Some(10));
+    assert_eq!(c.calls[&20].event.state, State::Held);
+    let mut retry = tracked(&mut c, cmd);
+    c.update(20, Update::HoldResult(false, Ok(())));
+    assert!(retry.try_recv()?);
+    let mut split = tracked(&mut c, Command::Split { id: 20 });
+    c.update(20, Update::HoldResult(true, Err(anyhow!("488"))));
+    assert!(!split.try_recv()?);
+    assert!(c.snapshot().iter().all(|e| e.state == State::Conferenced));
+    let mut retry = tracked(&mut c, Command::Split { id: 10 });
+    c.update(10, Update::HoldResult(true, Ok(())));
+    assert!(retry.try_recv()?);
+    assert_eq!(c.connected(), Some(20));
+    Ok(())
+}
+
+#[test]
+fn hangup_during_join_never_bridges_an_ended_participant() -> Result<()> {
+    for ended in [1, 2] {
+        let mut c = controller();
+        let _ports = c.conference.test_ports(1, 2);
+        let _a = add(&mut c, 1, State::Connected);
+        let _b = add(&mut c, 2, State::Held);
+        let mut events = c.events.subscribe();
+        let mut result = tracked(&mut c, Command::Conference { id: 1, other: 2 });
+        c.update(ended, Update::Ended(Ok(())));
+        assert!(!result.try_recv()?);
+        assert_eq!(events.try_recv()?.state, State::Disconnected);
+        if ended == 1 {
+            assert!(c.transition.is_some());
+            c.update(2, Update::HoldResult(false, Ok(())));
+            assert_eq!(events.try_recv()?.state, State::Connected);
+        }
+        assert!(c.transition.is_none() && events.try_recv().is_err());
+        assert_eq!(c.connected(), Some(3 - ended));
+    }
+    Ok(())
+}
+
+#[test]
+fn losing_a_conference_member_returns_the_survivor_to_a_private_call() -> Result<()> {
+    for ended in [1, 2] {
+        for splitting in [None, Some(1), Some(2)] {
+            let mut c = controller();
+            let _ports = c.conference.test_ports(1, 2);
+            let _a = add(&mut c, 1, State::Connected);
+            let _b = add(&mut c, 2, State::Held);
+            request(&mut c, LocalCommand::Conference)?;
+            c.update(2, Update::HoldResult(false, Ok(())));
+            let split = splitting.map(|id| tracked(&mut c, Command::Split { id }));
+            let mut events = c.events.subscribe();
+            c.update(ended, Update::Ended(Ok(())));
+            let first = events.try_recv()?;
+            let next = events.try_recv()?;
+            assert_eq!((first.id, first.state), (ended, State::Disconnected));
+            assert_eq!((next.id, next.state), (3 - ended, State::Connected));
+            if let Some(mut pending) = split {
+                assert!(!pending.try_recv()?);
+                if splitting != Some(ended) {
+                    c.update(3 - ended, Update::HoldResult(true, Ok(())));
+                    assert_eq!(events.try_recv()?.state, State::Held);
+                }
+            }
+            assert!(c.transition.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lost_audio_after_resume_rolls_back_before_private_audio_can_resume() -> Result<()> {
+    let mut c = controller();
+    let ports = c.conference.test_ports(1, 2);
+    let _a = add(&mut c, 1, State::Connected);
+    let mut b = add(&mut c, 2, State::Held);
+    let mut reply = tracked(&mut c, Command::Conference { id: 1, other: 2 });
+    assert!(matches!(b.actions.try_recv()?, Action::SetHeld(false)));
+    drop(ports);
+    c.update(2, Update::HoldResult(false, Ok(())));
+    assert!(!reply.try_recv()?);
+    assert!(matches!(b.actions.try_recv()?, Action::SetHeld(true)));
+    assert!(request(&mut c, LocalCommand::Swap).is_err());
+    c.update(2, Update::HoldResult(true, Ok(())));
+    assert_eq!(c.connected(), Some(1));
+    assert_eq!(c.calls[&2].event.state, State::Held);
+    assert!(c.transition.is_none());
     Ok(())
 }

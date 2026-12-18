@@ -43,10 +43,12 @@ use webrtc::track::track_remote::TrackRemote;
 use crate::config::{AudioCodec, IceServerConfig};
 
 mod classic;
+mod conference;
 mod dtmf;
 mod hold;
 
 use classic::{ClassicConnection, ClassicMedia};
+pub(crate) use conference::Conference;
 use dtmf::DtmfReceiver;
 use hold::HoldControl;
 pub use hold::MediaHold;
@@ -136,6 +138,7 @@ pub struct Media {
     pcm: Option<mpsc::Receiver<Vec<i16>>>,
     dtmf: Option<broadcast::Receiver<char>>,
     receive: MediaSink,
+    conference: Option<conference::Attachment>,
     states: MediaStates,
 }
 
@@ -158,6 +161,9 @@ struct MediaStates {
 
 #[derive(Clone)]
 struct MediaSink {
+    // The receive task can start before the application attaches its PCM
+    // driver. The weak link must not keep the driver (or a bridge) alive.
+    port: Arc<RwLock<std::sync::Weak<conference::Port>>>,
     hold: MediaHold,
     pcm: mpsc::Sender<Vec<i16>>,
     subscribers: broadcast::WeakSender<Arc<[i16]>>,
@@ -176,7 +182,10 @@ pub struct PcmIo {
     /// Samples to send at `sample_rate`. Use short chunks for live sources.
     /// The bounded queue applies backpressure to producers.
     pub input: mpsc::Sender<Vec<i16>>,
-    /// Decoded incoming chunks. A slow receiver skips older chunks and is notified of lag.
+    /// Local playback. During a conference the active device receives both
+    /// remote parties, while the other device stays silent. Use
+    /// [Media::subscribe_pcm] for an individual participant's decoded audio.
+    /// A slow receiver skips older chunks and is notified of lag.
     pub output: broadcast::Receiver<Arc<[i16]>>,
 }
 
@@ -448,6 +457,7 @@ impl Media {
         let (dtmf_broadcast, remote_dtmf) = broadcast::channel(DTMF_RECEIVE_QUEUE);
         let hold = HoldControl::new();
         let receive = MediaSink {
+            port: Arc::default(),
             hold: hold.subscribe(),
             pcm: sender,
             subscribers: pcm_broadcast.downgrade(),
@@ -483,6 +493,7 @@ impl Media {
             pcm: Some(pcm),
             dtmf: Some(remote_dtmf),
             receive,
+            conference: None,
             states,
         }
     }
@@ -501,7 +512,22 @@ impl Media {
         self.player.clone()
     }
 
-    /// Observe the aggregate local and peer hold state for device routing.
+    pub(crate) fn attach_conference(&mut self, id: u32, conference: Conference) {
+        self.conference = Some(conference::Attachment::new(id, conference));
+    }
+
+    /// Observe whether this call should release its microphone and speaker.
+    /// A conference uses one device for both remote participants, even when
+    /// the device owner's SIP leg is placed on hold by its remote party.
+    pub fn subscribe_device(&self) -> MediaHold {
+        let hold = self.subscribe_hold();
+        match self.conference.as_ref() {
+            Some(attachment) => hold.with_role(attachment.role()),
+            None => hold,
+        }
+    }
+
+    /// Observe the aggregate local and peer hold state of this SIP dialog.
     pub fn subscribe_hold(&self) -> MediaHold {
         self.player.hold.subscribe()
     }
@@ -566,14 +592,26 @@ impl Media {
             .try_lock_owned()
             .context("there is already an audio sender for this call")?;
         let (input, pcm) = mpsc::channel(PCM_INPUT_QUEUE);
+        let port = self
+            .conference
+            .as_ref()
+            .map(|attachment| attachment.open(sample_rate, self.subscribe_hold()))
+            .transpose()?;
+        let output = if let Some(port) = &port {
+            let output = port.speaker.subscribe();
+            *self.receive.port.write().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(port);
+            output
+        } else {
+            self.subscribe_pcm()
+        };
         let ports = PcmIo {
             sample_rate,
             input,
-            output: self.subscribe_pcm(),
+            output,
         };
-        let hold = self.subscribe_hold();
+        let device = self.subscribe_device();
         let driver = async move {
-            let frames = realtime_frames(pcm, sample_rate as usize / 50, hold);
+            let frames = realtime_frames(pcm, sample_rate as usize / 50, device, port);
             tokio::select! {
                 biased;
                 () = player.stop.cancelled() => Ok(()),
@@ -1455,19 +1493,20 @@ impl AudioBinding {
 fn realtime_frames(
     mut pcm: mpsc::Receiver<Vec<i16>>,
     frame_samples: usize,
-    mut hold: MediaHold,
+    mut device: MediaHold,
+    port: Option<Arc<conference::Port>>,
 ) -> impl Stream<Item = [i16; MAX_FRAME_SAMPLES]> {
     let mut pending = Vec::new().into_iter();
-    stream::iter(std::iter::from_fn(move || {
+    let mut capture = move || {
         let mut frame = [0; MAX_FRAME_SAMPLES];
-        if hold.discard_buffered() {
+        if device.discard_buffered() {
             pending = Vec::new().into_iter();
             // The input can contain more than a frame per chunk. Drop whole
             // chunks, bounded by the queue capacity even with a busy producer.
             for _ in 0..pcm.len() {
                 let _ = pcm.try_recv();
             }
-            return Some(frame);
+            return frame;
         }
         let mut filled = 0;
         // Bound the work per tick even if a producer fills the queue with empty chunks.
@@ -1482,7 +1521,11 @@ fn realtime_frames(
             let Ok(chunk) = pcm.try_recv() else { break };
             pending = chunk.into_iter();
         }
-        Some(frame)
+        frame
+    };
+    stream::iter(std::iter::repeat_with(move || match &port {
+        Some(port) => port.tick(&mut capture),
+        None => capture(),
     }))
 }
 
@@ -1957,6 +2000,14 @@ async fn receive_pcm(
         let Ok(packet) = packet else {
             return;
         };
+        // A slow observer or decoder may span a join or split. Never
+        // deliver a private packet to a different set of listeners.
+        let route = sink
+            .port
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+            .map(|port| (port.revision(), port));
         if sink.hold.is_held() {
             // Keep consuming SRTP, including duplicate event end packets.
             // Remember held digits so a retransmission cannot surface later.
@@ -1992,6 +2043,9 @@ async fn receive_pcm(
             && let Some(decoded) = decoder.decode(&packet.payload, pcm_rate)
             && !decoded.is_empty()
         {
+            if let Some((revision, port)) = route {
+                port.receive_at(revision, &decoded);
+            }
             if let Some(subscribers) = sink.subscribers.upgrade()
                 && subscribers.receiver_count() != 0
             {
@@ -2052,7 +2106,7 @@ mod tests {
     async fn hold_discards_partial_chunks_and_queued_microphone_frames() -> Result<()> {
         let control = HoldControl::new();
         let (input, pcm) = mpsc::channel(PCM_INPUT_QUEUE);
-        let mut frames = realtime_frames(pcm, 160, control.subscribe());
+        let mut frames = realtime_frames(pcm, 160, control.subscribe(), None);
         input.send(vec![100; 960]).await?;
         assert_eq!(frames.next().await.unwrap()[0], 100);
         control.local.send_replace(true);

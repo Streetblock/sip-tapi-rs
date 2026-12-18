@@ -17,7 +17,7 @@ fn positive_id(value: &str) -> Option<u32> {
     value.parse().ok().filter(|id| *id != 0)
 }
 
-/// v2 keeps fire-and-forget commands and adds correlated asynchronous results.
+/// v3 adds local conferences. Control requests and results use a connection-local ID.
 #[cfg(any(windows, test))]
 fn envelope(line: &str) -> Option<(Option<u32>, &str)> {
     if let Some(fields) = line.strip_prefix("REQ\t") {
@@ -34,7 +34,9 @@ fn decode(line: &str) -> Option<Command> {
     let verb = parts.next()?;
     let id = positive_id(parts.next()?)?;
     let command = match verb {
-        "DIAL" if id < INCOMING_ID => {
+        // The last ID before the console range is reserved for the local
+        // conference parent in Windows. Only real dialogs use this wire.
+        "DIAL" if id < INCOMING_ID / 2 - 1 => {
             let number = parts.next().filter(|value| valid_number(value))?;
             Command::Dial {
                 id,
@@ -46,6 +48,14 @@ fn decode(line: &str) -> Option<Command> {
         "HOLD" => Command::Hold { id },
         "RESUME" => Command::Resume { id },
         "SWAP" => Command::Swap { id },
+        "CONFERENCE" => {
+            let other = positive_id(parts.next()?)?;
+            if other == id {
+                return None;
+            }
+            Command::Conference { id, other }
+        }
+        "SPLIT" => Command::Split { id },
         "BLIND" => Command::BlindTransfer {
             id,
             number: parts
@@ -73,6 +83,7 @@ fn encode(event: &Event) -> String {
         State::Offering => "OFFERING",
         State::Connected => "CONNECTED",
         State::Held => "HELD",
+        State::Conferenced => "CONFERENCED",
         State::Disconnected => "DISCONNECTED",
     };
     let number = if valid_number(&event.number) {
@@ -149,7 +160,7 @@ mod windows {
         write(&mut writer, "READY\n").await?;
         loop {
             tokio::select! {
-                // A successful hold/answer/swap publishes state before it
+                // A successful call control operation publishes state before it
                 // resolves its request. Preserve this order on the pipe.
                 biased;
                 event = events.recv() => {
@@ -261,7 +272,29 @@ mod tests {
                 consultation: 8
             })
         );
+        assert_eq!(
+            decode("CONFERENCE\t2147483648\t8"),
+            Some(Command::Conference {
+                id: INCOMING_ID,
+                other: 8
+            })
+        );
+        assert_eq!(decode("SPLIT\t8"), Some(Command::Split { id: 8 }));
+        assert_eq!(
+            encode(&Event {
+                id: 8,
+                state: State::Conferenced,
+                number: "123".into()
+            }),
+            "EVENT\t8\tCONFERENCED\t123\n"
+        );
         for invalid in [
+            "CONFERENCE\t8",
+            "CONFERENCE\t8\t8",
+            "CONFERENCE\t8\t0",
+            "CONFERENCE\t8\t9\t10",
+            "SPLIT\t0",
+            "SPLIT\t1\t2",
             "BLIND\t8\tsip:123@example.org",
             "BLIND\t8\t123?Replaces=extra",
             "BLIND\t8\t12",
@@ -272,6 +305,8 @@ mod tests {
             "RESUME\t1\t2",
             "SWAP\t",
             "DIAL\t0\t123",
+            "DIAL\t1073741823\t123",
+            "DIAL\t1073741824\t123",
             "DIAL\t2147483648\t123",
             "DIAL\t2\t**610",
             "DIAL\t2\t+123?x",
@@ -367,6 +402,96 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(2), async {
             tokio::try_join!(serve, drive)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conference_replay_and_split_preserve_both_dialog_ids() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut server, client) = tokio::io::duplex(512);
+        let (commands, mut requests) = mpsc::channel(4);
+        let (events, receive) = broadcast::channel(4);
+        let drive = async {
+            let (read, mut write) = tokio::io::split(client);
+            let mut lines = BufReader::new(read).lines();
+            let Request::Snapshot(snapshot) = requests.recv().await.unwrap() else {
+                panic!("expected initial snapshot")
+            };
+            let first = Event {
+                id: 8,
+                state: State::Conferenced,
+                number: "123".into(),
+            };
+            let second = Event {
+                id: INCOMING_ID,
+                state: State::Conferenced,
+                number: "456".into(),
+            };
+            snapshot
+                .send((vec![first.clone(), second.clone()], receive))
+                .unwrap();
+            for frame in [
+                "EVENT\t8\tCONFERENCED\t123",
+                "EVENT\t2147483648\tCONFERENCED\t456",
+                "READY",
+            ] {
+                assert_eq!(lines.next_line().await?.unwrap(), frame);
+            }
+            write.write_all(b"REQ\t10\tSPLIT\t2147483648\n").await?;
+            let Request::Control {
+                command: Command::Split { id: INCOMING_ID },
+                reply: Some(split),
+            } = requests.recv().await.unwrap()
+            else {
+                panic!("expected split")
+            };
+            events.send(Event {
+                state: State::Held,
+                ..second.clone()
+            })?;
+            events.send(Event {
+                state: State::Connected,
+                ..first.clone()
+            })?;
+            split.send(true).unwrap();
+            for frame in [
+                "EVENT\t2147483648\tHELD\t456",
+                "EVENT\t8\tCONNECTED\t123",
+                "RESULT\t10\tOK",
+            ] {
+                assert_eq!(lines.next_line().await?.unwrap(), frame);
+            }
+            write
+                .write_all(b"REQ\t11\tCONFERENCE\t8\t2147483648\n")
+                .await?;
+            let Request::Control {
+                command:
+                    Command::Conference {
+                        id: 8,
+                        other: INCOMING_ID,
+                    },
+                reply: Some(join),
+            } = requests.recv().await.unwrap()
+            else {
+                panic!("expected conference")
+            };
+            events.send(first)?;
+            events.send(second)?;
+            join.send(true).unwrap();
+            for frame in [
+                "EVENT\t8\tCONFERENCED\t123",
+                "EVENT\t2147483648\tCONFERENCED\t456",
+                "RESULT\t11\tOK",
+            ] {
+                assert_eq!(lines.next_line().await?.unwrap(), frame);
+            }
+            write.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::try_join!(windows::connected(&mut server, &commands), drive)
         })
         .await??;
         Ok(())

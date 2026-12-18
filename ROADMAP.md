@@ -1,6 +1,6 @@
 # Roadmap für sip-tapi-rs
 
-Konsole und Windows-TAPI verwenden denselben Gesprächsdienst und Audiopfad. Als Nächstes sollen zwei Gespräche, Halten, Makeln und Vermitteln mit der eingesetzten Cobra-Version und der Telefonanlage live geprüft werden.
+Konsole und Windows-TAPI verwenden denselben Gesprächsdienst und Audiopfad. Als Nächstes sollen zwei Gespräche, Halten, Makeln, Vermitteln und Dreierkonferenzen mit der eingesetzten Cobra-Version und der Telefonanlage live geprüft werden.
 
 ## Stand und Testabdeckung
 
@@ -18,7 +18,7 @@ Die Reihenfolge richtet sich nach dem Nutzen für Cobra und danach, wie viele Fu
 
 | Reihenfolge | Funktion | Nutzen und Entscheidung | Ort und Aufwand |
 | --- | --- | --- | --- |
-| Nächster Windows-Schritt | Cobra und TAPI im Live-Pilot | Update von v1 auf v2, Anklopfen, getrennte Gesprächsanzeige, Halten, Makeln und beide Arten der Vermittlung prüfen. | Windows-Adapter · mittel |
+| Nächster Windows-Schritt | Cobra und TAPI im Live-Pilot | Update auf v3, Anklopfen, getrennte Gesprächsanzeige, Halten, Makeln, Vermitteln und beide Wege zur Konferenz prüfen. | Windows-Adapter · mittel |
 | Umgesetzt | Gemeinsamer Gesprächsdienst und Wiederverbindung | CLI und TAPI teilen Zustände und Fehler. Der Windows-Starter meldet den Client nach vorübergehendem Ausfall wieder an. | Kern und Windows-Starter |
 | Umgesetzt | Getaktete PCM-Ein- und -Ausgänge | Ermöglichen einen Betrieb ohne Audiogerät und bilden die Grundlage für Ansagen, Mithören, Mischung und zuverlässige Tastentöne. | Kern |
 | Im Pilot mit einem Gespräch erprobt | Klassisches SIP für native Desktop-Clients | Hoch. SIP/TLS mit SRTP ist als Profil auswählbar. Nach breiterer Erprobung als Desktop-Standard bewerten. | SIP-Transport und Medienadapter · groß |
@@ -28,7 +28,7 @@ Die Reihenfolge richtet sich nach dem Nutzen für Cobra und danach, wie viele Fu
 | 5 | Sprachaktivität und Barge-in | Hoch für Sprachdialoge. Eingehende Sprache oder DTMF können eine laufende Ansage unterbrechen. | VAD als Adapter · Abbruch im Audiopfad · mittel |
 | 5 | Programmatische Steuerung und MCP | Sinnvoll nach dem IVR. Werkzeug und KI bedienen dieselbe Gesprächs-API. Ein Sprachagent nutzt zusätzlich die Audioports. | Separater Prozess oder Crate · mittel |
 | Nach Bedarf | Zusätzliche TAPI-Funktionen | TAPI-DTMF und die Wahl zwischen mehreren Konten anhand des Cobra-Piloten bewerten. | Windows-Adapter · je nach Funktion |
-| Offen | Dreierkonferenz | Bisher nicht unterstützt. Konferenzraum der Telefonanlage oder lokale Audiomischung prüfen. | Anlage oder Audiopfad und Windows-Adapter |
+| Lokal getestet | Dreierkonferenz | Zwei SIP-Gespräche mit dem Headset verbinden, trennen und einzeln oder gemeinsam beenden. Die Live-Abnahme in Cobra steht aus. | [Audiomischer](src/media/conference.rs) und [Gesprächssteuerung](src/call_service/conference.rs) |
 | Nach Bedarf | Impulswahl (IWV) für analoge Altgeräte | Bei Bedarf an einem Wählscheibentelefon umsetzen. Zuerst prüfen, ob der Analogadapter die Wahl bereits in einen SIP-Anruf übersetzt. | Separater Legacy-Adapter · Aufwand hardwareabhängig |
 | Nach Bedarf | Lokale Audiobrücke | Für ein externes IVR oder Anlagen ohne REFER zwei getrennte Sitzungen lokal verbinden. | Kern und eigener Bridge-Adapter · groß |
 | Nach Bedarf | RTP-Weiterleitung | Für die direkte Weitergabe zwischen Gesprächen bei kompatiblen Medien und messbarem Gewinn prüfen. | Medien · groß |
@@ -38,9 +38,11 @@ Die Reihenfolge richtet sich nach dem Nutzen für Cobra und danach, wie viele Fu
 
 Der [Gesprächsdienst](src/call_service.rs) verwaltet zwei Dialoge auf einer Registrierung. Beim Makeln muss das erste Gespräch gehalten sein, bevor das zweite Audio bekommt. Die [Konsole](src/bin/sip-tapi.rs) zeigt die IDs mit `calls`. `blind NUMMER [ID]` vermittelt direkt, `complete ORIGINAL_ID RÜCKFRAGE_ID` verbindet beide Gegenstellen nach einer Rückfrage. Der Client wartet auf die Bestätigung der Vermittlung. [TAPI-Protokoll](src/cti.rs)
 
+**Lokale Dreierkonferenz.** `conference` verbindet die lokale Person mit zwei Gegenstellen. Beide SIP-Dialoge behalten ihren Codec, ihre Schlüssel und ihren RTP-Takt. Der Rechner mischt für jeden Empfänger die jeweils anderen Stimmen. `split ID` hält den ausgewählten Teilnehmer und führt das andere Gespräch einzeln fort. TAPI bildet die Konferenz als zusätzliches lokales Objekt ab. Die beiden Teilnehmer bleiben über ihre eigenen Gesprächs-IDs erreichbar.
+
 **Abnahme.** CLI und TAPI verwenden dieselben Übergänge. Tests decken gleichzeitiges Auflegen und Verbindungsaufbau, Besetzt, Abbruch, Auflegen durch die Gegenstelle und WSS-Verlust ab. Nach einem Verbindungsverlust registriert sich der Client mit begrenztem Backoff erneut und kann einen neuen Anruf führen. Der beendete Anruf hat genau einen Abschlusszustand.
 
-**Abnahme unter Windows.** Nach dem Build prüft `ctest --test-dir build/tapi -C Release --output-on-failure` den Provider offline. Anschließend Client und Provider gemeinsam über `Setup.cmd` aktualisieren und die vorhandene Registrierung sowie das Benutzerprofil prüfen. Mit freien Testnebenstellen die echten Anrufe über `tapi-probe.exe` mit `hold`, `swap`, `blind` und `consult` ausführen. In Cobra die verfügbaren Aktionen, Rufnummernzuordnung, Audiotrennung, Auflegen von beiden Seiten und Rückkehr nach abgelehnter Vermittlung prüfen. [Windows-Einrichtung](README.de.md#unter-windows)
+**Abnahme unter Windows.** Nach dem Build prüft `ctest --test-dir build/tapi -C Release --output-on-failure` den Provider offline. Anschließend Client und Provider gemeinsam über `Setup.cmd` aktualisieren und die vorhandene Registrierung sowie das Benutzerprofil prüfen. Mit freien Testnebenstellen die echten Anrufe über `tapi-probe.exe` mit `hold`, `swap`, `blind`, `consult`, `conference` und `merge` ausführen. In Cobra die verfügbaren Aktionen, Rufnummernzuordnung, Audiotrennung, Auflegen von beiden Seiten und Rückkehr nach abgelehnter Vermittlung prüfen. [Windows-Einrichtung](README.de.md#unter-windows)
 
 ## Audiopfad und Telefonmenü
 

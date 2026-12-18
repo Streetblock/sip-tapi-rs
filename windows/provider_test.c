@@ -21,6 +21,10 @@ static PVOID volatile incoming;
 static volatile LONG replies[64];
 static volatile LONG results[64];
 static volatile LONG setup_id;
+static volatile LONG parent_request;
+static volatile LONG replay;
+static PVOID volatile replay_handles[3];
+static PVOID volatile reported_parent;
 
 static void CALLBACK completed(DRV_REQUESTID id, LONG result)
 {
@@ -35,8 +39,24 @@ static void CALLBACK event(HTAPILINE device, HTAPICALL call, DWORD msg,
     (void)device;
     (void)third;
     if (msg == LINE_NEWCALL) {
-        *(HTAPICALL *)second = (HTAPICALL)2;
-        InterlockedExchangePointer(&incoming, (PVOID)first);
+        LONG index = InterlockedCompareExchange(&replay, 0, 0);
+        if (index) {
+            CHECK(index <= 3);
+            *(HTAPICALL *)second = (HTAPICALL)(UINT_PTR)(index + 10);
+            InterlockedExchangePointer(&replay_handles[index - 1], (PVOID)first);
+            InterlockedIncrement(&replay);
+        } else {
+            *(HTAPICALL *)second = (HTAPICALL)2;
+            InterlockedExchangePointer(&incoming, (PVOID)first);
+        }
+    }
+    if (call == (HTAPICALL)5 && msg == LINE_CALLSTATE) {
+        LONG id = InterlockedCompareExchange(&parent_request, 0, 0);
+        CHECK(id && replies[id] && !results[id]);
+    }
+    if (msg == LINE_CALLSTATE && first == LINECALLSTATE_CONFERENCED) {
+        CHECK(second && second != (DWORD_PTR)call);
+        InterlockedExchangePointer(&reported_parent, (PVOID)second);
     }
     /* A consultation handle must not escape before setup succeeds. */
     if (call == (HTAPICALL)3 && msg == LINE_CALLSTATE) {
@@ -127,12 +147,239 @@ static void open_provider(void)
     LINEADDRESSCAPS caps = {0};
     caps.dwTotalSize = sizeof(caps);
     CHECK(!TSPI_lineGetAddressCaps(1, 0, VERSION, 0, &caps));
-    CHECK(caps.dwMaxNumActiveCalls == 2 && caps.dwMaxNumOnHoldPendingCalls == 1);
-    CHECK(caps.dwTransferModes == LINETRANSFERMODE_TRANSFER);
+    CHECK(caps.dwMaxNumActiveCalls == 3 && caps.dwMaxNumOnHoldPendingCalls == 1);
+    CHECK(caps.dwTransferModes == (LINETRANSFERMODE_TRANSFER | LINETRANSFERMODE_CONFERENCE));
+    CHECK(caps.dwMaxNumConference == 3 && caps.dwMaxNumTransConf == 3);
+    CHECK(caps.dwAddrCapFlags & LINEADDRCAPFLAGS_CONFDROP);
+    CHECK(caps.dwRemoveFromConfCaps == LINEREMOVEFROMCONF_ANY);
+    CHECK(caps.dwRemoveFromConfState == LINECALLSTATE_ONHOLD);
+    CHECK(caps.dwCallFeatures2 & LINECALLFEATURE2_TRANSFERCONF);
     DWORD expected = LINECALLFEATURE_HOLD | LINECALLFEATURE_UNHOLD | LINECALLFEATURE_SWAPHOLD |
-        LINECALLFEATURE_BLINDTRANSFER | LINECALLFEATURE_SETUPTRANSFER | LINECALLFEATURE_COMPLETETRANSF;
+        LINECALLFEATURE_BLINDTRANSFER | LINECALLFEATURE_SETUPTRANSFER | LINECALLFEATURE_COMPLETETRANSF |
+        LINECALLFEATURE_SETUPCONF | LINECALLFEATURE_ADDTOCONF | LINECALLFEATURE_REMOVEFROMCONF;
     CHECK((caps.dwCallFeatures & expected) == expected);
     counts(0, 0, 0, TRUE);
+}
+
+static void check_bridge(HDRVCALL a, HDRVCALL b, HDRVCALL parent, HTAPICALL tapi_parent)
+{
+    CHECK(status(a).dwCallState == LINECALLSTATE_CONFERENCED);
+    CHECK(status(b).dwCallState == LINECALLSTATE_CONFERENCED);
+    CHECK(status(parent).dwCallState == LINECALLSTATE_CONNECTED);
+    CHECK(status(a).dwCallFeatures & LINECALLFEATURE_REMOVEFROMCONF);
+    CHECK(status(b).dwCallFeatures & LINECALLFEATURE_REMOVEFROMCONF);
+    CHECK(status(parent).dwCallFeatures == LINECALLFEATURE_DROP);
+    CHECK(InterlockedCompareExchangePointer(&reported_parent, NULL, NULL) == (PVOID)tapi_parent);
+    LINECALLINFO info = {0};
+    info.dwTotalSize = sizeof(info);
+    CHECK(!TSPI_lineGetCallInfo(parent, &info) && info.dwOrigin == LINECALLORIGIN_CONFERENCE);
+    DWORD id = info.dwCallID;
+    CHECK(!TSPI_lineGetCallInfo(a, &info) && info.dwRelatedCallID == id);
+    CHECK(!TSPI_lineGetCallInfo(b, &info) && info.dwRelatedCallID == id);
+    counts(3, 0, 0, FALSE);
+}
+
+static void test_conference(void)
+{
+    open_provider();
+    HDRVCALL a, b, parent;
+    CHECK(TSPI_lineMakeCall(32, line, (HTAPICALL)1, &a, L"111", 0, NULL) == 32);
+    expect("DIAL\t1\t111\n");
+    emit("EVENT\t1\tCONNECTED\t111\n");
+    WAIT(status(a).dwCallFeatures & LINECALLFEATURE_SETUPCONF);
+    CHECK(TSPI_lineSetupConference(33, a, line, (HTAPICALL)5, &parent, (HTAPICALL)3,
+                                   &b, 4, NULL) == (LONG)LINEERR_CONFERENCEFULL);
+    CHECK(TSPI_lineSetupConference(33, NULL, line, (HTAPICALL)5, &parent, (HTAPICALL)3,
+                                   &b, 3, NULL) == (LONG)LINEERR_INVALCALLHANDLE);
+    InterlockedExchange(&parent_request, 33);
+    InterlockedExchange(&setup_id, 33);
+    CHECK(TSPI_lineSetupConference(33, a, NULL, (HTAPICALL)5, &parent, (HTAPICALL)3,
+                                   &b, 3, NULL) == 33);
+    expect("REQ\t1\tHOLD\t1\n");
+    counts(1, 0, 0, FALSE);
+    emit("RESULT\t1\tERROR\n");
+    reply(33, (LONG)LINEERR_OPERATIONFAILED);
+    CHECK(TSPI_lineCloseCall(parent) == (LONG)LINEERR_INVALCALLHANDLE);
+    CHECK(TSPI_lineCloseCall(b) == (LONG)LINEERR_INVALCALLHANDLE);
+    counts(1, 0, 0, TRUE);
+
+    InterlockedExchange(&parent_request, 34);
+    InterlockedExchange(&setup_id, 34);
+    CHECK(TSPI_lineSetupConference(34, a, line, (HTAPICALL)5, &parent, (HTAPICALL)3,
+                                   &b, 3, NULL) == 34);
+    expect("REQ\t2\tHOLD\t1\n");
+    emit("EVENT\t1\tHELD\t111\nRESULT\t2\tOK\n");
+    reply(34, 0);
+    counts(2, 0, 1, FALSE);
+    CHECK(status(parent).dwCallState == LINECALLSTATE_ONHOLDPENDCONF);
+    CHECK(status(a).dwCallState == LINECALLSTATE_CONFERENCED);
+    CHECK(status(b).dwCallState == LINECALLSTATE_DIALTONE);
+    CHECK(TSPI_lineAddToConference(35, parent, b) == (LONG)LINEERR_INVALCALLSTATE);
+    CHECK(TSPI_lineUnhold(35, parent) == 35);
+    expect("REQ\t3\tRESUME\t1\n");
+    emit("EVENT\t1\tCONNECTED\t111\nRESULT\t3\tOK\n");
+    reply(35, 0);
+    CHECK(status(a).dwCallState == LINECALLSTATE_CONNECTED);
+    CHECK(status(b).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(status(parent).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(!TSPI_lineCloseCall(parent) && !TSPI_lineCloseCall(b));
+    counts(1, 0, 0, TRUE);
+    puts("PASS conference setup rejection, hidden handles and cancellation");
+
+    InterlockedExchange(&parent_request, 36);
+    InterlockedExchange(&setup_id, 36);
+    CHECK(TSPI_lineSetupConference(36, a, NULL, (HTAPICALL)5, &parent, (HTAPICALL)3,
+                                   &b, 3, NULL) == 36);
+    expect("REQ\t4\tHOLD\t1\n");
+    emit("EVENT\t1\tHELD\t111\nRESULT\t4\tOK\n");
+    reply(36, 0);
+    CHECK(TSPI_lineDial(37, b, L"222", 0) == 37);
+    expect("DIAL\t4\t222\n");
+    emit("EVENT\t4\tCONNECTED\t222\n");
+    WAIT(status(parent).dwCallFeatures & LINECALLFEATURE_ADDTOCONF);
+    CHECK(TSPI_lineAddToConference(38, parent, a) == (LONG)LINEERR_INVALCONSULTCALLHANDLE);
+    CHECK(TSPI_lineAddToConference(38, parent, b) == 38);
+    expect("REQ\t5\tCONFERENCE\t1\t4\n");
+    emit("RESULT\t5\tERROR\n");
+    reply(38, (LONG)LINEERR_OPERATIONFAILED);
+    CHECK(status(parent).dwCallState == LINECALLSTATE_ONHOLDPENDCONF);
+    CHECK(status(b).dwCallState == LINECALLSTATE_CONNECTED);
+    CHECK(TSPI_lineAddToConference(39, parent, b) == 39);
+    expect("REQ\t6\tCONFERENCE\t1\t4\n");
+    emit("EVENT\t4\tCONFERENCED\t222\nEVENT\t1\tCONFERENCED\t111\nRESULT\t6\tOK\n");
+    reply(39, 0);
+    check_bridge(a, b, parent, (HTAPICALL)5);
+    CHECK(TSPI_lineHold(40, b) == (LONG)LINEERR_INVALCALLSTATE);
+    CHECK(TSPI_lineRemoveFromConference(40, parent) == (LONG)LINEERR_INVALCALLSTATE);
+    CHECK(TSPI_lineRemoveFromConference(40, b) == 40);
+    expect("REQ\t7\tSPLIT\t4\n");
+    emit("RESULT\t7\tERROR\n");
+    reply(40, (LONG)LINEERR_OPERATIONFAILED);
+    check_bridge(a, b, parent, (HTAPICALL)5);
+    CHECK(TSPI_lineRemoveFromConference(41, b) == 41);
+    expect("REQ\t8\tSPLIT\t4\n");
+    emit("EVENT\t4\tHELD\t222\nEVENT\t1\tCONNECTED\t111\nRESULT\t8\tOK\n");
+    reply(41, 0);
+    CHECK(status(a).dwCallState == LINECALLSTATE_CONNECTED);
+    CHECK(status(b).dwCallState == LINECALLSTATE_ONHOLD);
+    CHECK(status(parent).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(!TSPI_lineCloseCall(parent));
+    counts(1, 1, 0, FALSE);
+    puts("PASS setup, consultation, add, split and rejected conference operations");
+
+    CHECK(status(a).dwCallFeatures2 & LINECALLFEATURE2_TRANSFERCONF);
+    InterlockedExchange(&parent_request, 42);
+    CHECK(TSPI_lineCompleteTransfer(42, a, b, (HTAPICALL)5, &parent, LINETRANSFERMODE_CONFERENCE) == 42);
+    expect("REQ\t9\tCONFERENCE\t1\t4\n");
+    emit("RESULT\t9\tERROR\n");
+    reply(42, (LONG)LINEERR_OPERATIONFAILED);
+    CHECK(TSPI_lineCloseCall(parent) == (LONG)LINEERR_INVALCALLHANDLE);
+    counts(1, 1, 0, FALSE);
+    InterlockedExchange(&parent_request, 43);
+    CHECK(TSPI_lineCompleteTransfer(43, a, b, (HTAPICALL)5, &parent, LINETRANSFERMODE_CONFERENCE) == 43);
+    expect("REQ\t10\tCONFERENCE\t1\t4\n");
+    emit("EVENT\t1\tCONFERENCED\t111\nEVENT\t4\tCONFERENCED\t222\nRESULT\t10\tOK\n");
+    reply(43, 0);
+    check_bridge(a, b, parent, (HTAPICALL)5);
+    CHECK(TSPI_lineDrop(44, parent, NULL, 0) == 44);
+    expect("DROP\t1\nDROP\t4\n");
+    emit("EVENT\t4\tDISCONNECTED\t222\n");
+    WAIT(status(b).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(!replies[44]);
+    emit("EVENT\t1\tDISCONNECTED\t111\n");
+    reply(44, 0);
+    counts(0, 0, 0, TRUE);
+    CHECK(!TSPI_lineCloseCall(parent) && !TSPI_lineCloseCall(a) && !TSPI_lineCloseCall(b));
+    CHECK(!available());
+    puts("PASS merge existing calls and drop both legs through parent");
+
+    CloseHandle(pipe);
+    WAIT(!(line_status().dwDevStatusFlags & LINEDEVSTATUSFLAGS_CONNECTED));
+    create_pipe();
+    WAIT(ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED);
+    InterlockedExchange(&replay, 1);
+    emit("EVENT\t7\tCONFERENCED\t111\nEVENT\t8\tCONFERENCED\t222\nREADY\n");
+    WAIT(line_status().dwDevStatusFlags & LINEDEVSTATUSFLAGS_CONNECTED);
+    CHECK(InterlockedExchange(&replay, 0) == 4);
+    a = (HDRVCALL)replay_handles[0];
+    b = (HDRVCALL)replay_handles[1];
+    parent = (HDRVCALL)replay_handles[2];
+    check_bridge(a, b, parent, (HTAPICALL)13);
+    emit("EVENT\t7\tDISCONNECTED\t111\nEVENT\t8\tCONNECTED\t222\n");
+    WAIT(status(parent).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(status(a).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(status(b).dwCallState == LINECALLSTATE_CONNECTED);
+    CHECK(!TSPI_lineCloseCall(a) && !TSPI_lineCloseCall(parent));
+    counts(1, 0, 0, TRUE);
+    CHECK(!available());
+    puts("PASS conference replay and remote BYE with survivor");
+
+    InterlockedExchange(&parent_request, 45);
+    InterlockedExchange(&setup_id, 45);
+    CHECK(TSPI_lineSetupConference(45, b, line, (HTAPICALL)5, &parent, (HTAPICALL)3,
+                                   &a, 3, NULL) == 45);
+    expect("REQ\t11\tHOLD\t8\n");
+    emit("EVENT\t8\tHELD\t222\nRESULT\t11\tOK\n");
+    reply(45, 0);
+    CHECK(!TSPI_lineCloseCall(parent));
+    expect("DROP\t8\n");
+    emit("EVENT\t8\tDISCONNECTED\t222\n");
+    WAIT(status(b).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(status(a).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(!available());
+    counts(0, 0, 0, TRUE);
+    CHECK(!TSPI_lineClose(line));
+    CHECK(!TSPI_providerShutdown(VERSION, 42));
+    CloseHandle(pipe);
+    puts("PASS close parent during setup sends no synthetic DROP");
+}
+
+static void test_concurrent_conference(void)
+{
+    open_provider();
+    HDRVCALL a, b, parent;
+    CHECK(TSPI_lineMakeCall(46, line, (HTAPICALL)1, &a, L"111", 0, NULL) == 46);
+    expect("DIAL\t1\t111\n");
+    emit("EVENT\t1\tCONNECTED\t111\n");
+    WAIT(status(a).dwCallFeatures & LINECALLFEATURE_SETUPCONF);
+    CHECK(TSPI_lineMakeCall(47, line, (HTAPICALL)4, &b, L"222", 0, NULL) == 47);
+    expect("DIAL\t2\t222\n");
+    emit("EVENT\t1\tHELD\t111\nEVENT\t2\tCONNECTED\t222\n");
+    WAIT(status(a).dwCallFeatures & LINECALLFEATURE_COMPLETETRANSF);
+
+    /* A console join beat this request. The rejected new handle is not
+     * valid, but TAPI still needs to know that audio is now shared. */
+    InterlockedExchangePointer(&incoming, NULL);
+    InterlockedExchange(&parent_request, 48);
+    CHECK(TSPI_lineCompleteTransfer(48, a, b, (HTAPICALL)5, &parent, LINETRANSFERMODE_CONFERENCE) == 48);
+    expect("REQ\t1\tCONFERENCE\t1\t2\n");
+    emit("EVENT\t2\tCONFERENCED\t222\nEVENT\t1\tCONFERENCED\t111\nRESULT\t1\tERROR\n");
+    reply(48, (LONG)LINEERR_OPERATIONFAILED);
+    CHECK(TSPI_lineCloseCall(parent) == (LONG)LINEERR_INVALCALLHANDLE);
+    WAIT(InterlockedCompareExchangePointer(&incoming, NULL, NULL));
+    parent = (HDRVCALL)InterlockedExchangePointer(&incoming, NULL);
+    check_bridge(a, b, parent, (HTAPICALL)2);
+    emit("EVENT\t2\tHELD\t222\nEVENT\t1\tCONNECTED\t111\n");
+    WAIT(status(parent).dwCallState == LINECALLSTATE_IDLE);
+    CHECK(!TSPI_lineCloseCall(parent));
+    counts(1, 1, 0, FALSE);
+    puts("PASS console join wins a concurrent TAPI merge");
+
+    InterlockedExchange(&parent_request, 49);
+    CHECK(TSPI_lineCompleteTransfer(49, a, b, (HTAPICALL)5, &parent, LINETRANSFERMODE_CONFERENCE) == 49);
+    expect("REQ\t2\tCONFERENCE\t1\t2\n");
+    CHECK(!TSPI_lineCloseCall(b));
+    reply(49, (LONG)LINEERR_OPERATIONFAILED);
+    expect("DROP\t2\n");
+    emit("EVENT\t1\tCONFERENCED\t111\nEVENT\t2\tCONFERENCED\t222\nRESULT\t2\tOK\n"
+         "EVENT\t2\tDISCONNECTED\t222\nEVENT\t1\tCONNECTED\t111\n");
+    WAIT(status(a).dwCallFeatures & LINECALLFEATURE_SETUPCONF);
+    CHECK(!InterlockedCompareExchangePointer(&incoming, NULL, NULL));
+    counts(1, 0, 0, TRUE);
+    CHECK(!TSPI_lineClose(line));
+    CHECK(!TSPI_providerShutdown(VERSION, 42));
+    CloseHandle(pipe);
+    puts("PASS closing a member during merge cannot leave a ghost conference");
 }
 
 int main(void)
@@ -258,7 +505,8 @@ int main(void)
     info.dwTotalSize = sizeof(info);
     CHECK(!TSPI_lineGetCallInfo(a, &info) && info.dwRelatedCallID == 5);
     CHECK(TSPI_lineCompleteTransfer(17, a, b, NULL, NULL, LINETRANSFERMODE_CONFERENCE) ==
-          (LONG)LINEERR_INVALTRANSFERMODE);
+          (LONG)LINEERR_INVALCONFCALLHANDLE);
+    CHECK(TSPI_lineCompleteTransfer(17, a, b, NULL, NULL, 0) == (LONG)LINEERR_INVALTRANSFERMODE);
     CHECK(TSPI_lineCompleteTransfer(17, a, b, NULL, NULL, LINETRANSFERMODE_TRANSFER) == 17);
     expect("REQ\t13\tCOMPLETE\t1\t5\n");
     emit("RESULT\t13\tERROR\n");
@@ -274,7 +522,7 @@ int main(void)
     WAIT(status(a).dwCallState == LINECALLSTATE_IDLE);
     CHECK(!available());
     CHECK(!TSPI_lineCloseCall(a) && !TSPI_lineCloseCall(b));
-    puts("PASS attended transfer, retry, BYE before result and no conference");
+    puts("PASS attended transfer, retry, BYE before result and invalid mode");
 
     CHECK(TSPI_lineMakeCall(19, line, (HTAPICALL)1, &a, L"666", 0, NULL) == 19);
     expect("DIAL\t6\t666\n");
@@ -387,5 +635,7 @@ int main(void)
     CHECK(!TSPI_lineClose(line));
     CHECK(!TSPI_providerShutdown(VERSION, 42));
     puts("PASS selecting either of two simultaneous offers and failed drop");
+    test_conference();
+    test_concurrent_conference();
     return 0;
 }

@@ -15,7 +15,7 @@ Cobra or another TAPI application
        microphone and speakers
 ```
 
-The console and Windows TAPI support two calls on one registered account, with call waiting, hold, swapping and blind or attended transfer. Only one call uses the headset at a time. Conferencing is not supported. The provider passes incoming caller ID to the TAPI application for contact matching when available. The SIP and media code originated in [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
+The console and Windows TAPI support two calls on one registered account, with call waiting, hold, swapping and blind or attended transfer. A local three-way conference connects the headset user and two remote parties. The provider passes incoming caller ID to the TAPI application for contact matching when available. The SIP and media code originated in [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
 
 ## Configure a SIP account
 
@@ -62,6 +62,9 @@ Select your headset as the default input and output device before calling. Use `
 | `hold [ID]` | Hold the connected call and suspend its microphone, playback and DTMF. |
 | `resume [ID]` | Retrieve a held call when no other call is connected. |
 | `swap [ID]` | Switch to the held call. The ID selects the destination. |
+| `conference [ID1 ID2]` | Join the connected and held calls with the local headset user. |
+| `split ID` | End the conference and put this participant on hold. Keep talking to the other party. |
+| `hangup all` | End both calls in an active conference. |
 | `blind NUMBER [ID]` | Transfer a call directly to a number in the registered SIP domain. Defaults to the connected call. |
 | `complete ORIGINAL_ID CONSULTATION_ID` | Connect the original party to the consultation party. One call must be connected and the other held. |
 | `hangup [ID]` | End a specific call or decline an offer. Defaults to the active call. |
@@ -69,6 +72,10 @@ Select your headset as the default input and output device before calling. Use `
 Brackets mark optional IDs. If more than one call matches, supply the ID from `calls`. A waiting call appears as `Offering` with a terminal bell. A third incoming call receives SIP 486.
 
 **Try a consultation.** Call a test extension. Once it is `Connected`, dial a second extension. The first call changes to `Held` before the second starts. After the second party answers, use `swap` to alternate. After `hangup`, use `resume` to retrieve the remaining call. If consultation setup fails, the client tries to restore the automatically held call. A call placed on hold manually stays held.
+
+**Start a three-way conference.** Set up a consultation as above. When `calls` shows one `Connected` and one `Held` call, enter `conference`. Both calls change to `Conferenced` and each person hears the other two. Use `split 7` to hold participant 7, or `hangup 7` to disconnect just that party. If either party hangs up, the remaining call continues privately. Split the conference before sending DTMF.
+
+The computer mixes the audio locally and must remain connected to both parties. The account must allow two calls and hold/resume via SIP re-INVITE. The conference works without a provider conference room or SIP REFER.
 
 **Transfer after consultation.** Once the second party answers, check `calls`. If the original call has ID 7 and the consultation has ID 9, enter `complete 7 9`. Wait for `Transfer confirmed`. If the transfer fails, check `calls` before deciding which call to retrieve.
 
@@ -120,7 +127,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup-SipTapi.ps1
 
 Setup requests elevation to register or update the TAPI provider. The SIP profile is saved to `%LOCALAPPDATA%\Streetblock\SipTapi\config.local.json`. It stores the SIP password in Windows Credential Manager. An explicitly set `SIP_PASSWORD` takes precedence. [Windows Credential Manager API](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew)
 
-**Upgrading from an earlier release.** End all calls, close Cobra and other TAPI applications, then run **Setup.cmd** from the new package. The client and provider must both use the v2 named pipe. Setup checks the provider hash and preserves its registration when replacing the file in System32. It stops if the file is locked or the registration is ambiguous. Press Enter at both account and password prompts to keep the existing profile and credentials.
+**Upgrading from an earlier release.** End all calls, close Cobra and other TAPI applications, then run **Setup.cmd** from the new package. The client and provider must both use the v3 named pipe. Setup checks the provider hash and preserves its registration when replacing the file in System32. It stops if the file is locked or the registration is ambiguous. Press Enter at both account and password prompts to keep the existing profile and credentials.
 
 **Streetblock SIP** starts the client in the background. **Streetblock SIP beenden** stops it and unregisters the SIP account. `Setup.cmd` enables startup at Windows sign-in. For manual setup, pass `-Autostart` to enable it. Run setup again to change the SIP password. The log lives at `%LOCALAPPDATA%\Streetblock\SipTapi\sip-tapi.log`. After a temporary connection failure, the background client retries with a delay of up to one minute.
 
@@ -140,6 +147,10 @@ $probe = "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe"
 | `& $probe swap FIRST SECOND` | Hold the first call, dial the second, switch back and drop both. |
 | `& $probe blind FIRST SECOND` | Transfer the first party directly to the second number. |
 | `& $probe consult FIRST SECOND` | Dial the second party and complete the transfer as soon as they answer. |
+| `& $probe conference FIRST SECOND` | Set up a conference with a consultation. After ten seconds, remove the second participant to hold and end both calls. |
+| `& $probe merge FIRST SECOND` | Merge two established calls and drop the conference after ten seconds. |
+
+Both conference tests query TAPI for membership. Listen for both other voices at each endpoint. In Cobra, also test that a participant placed on hold after the split cannot hear the private call.
 
 These features still need live testing on Windows and in Cobra. Check which actions Cobra exposes. During a call, ring the same line from another extension, answer the waiting call and confirm that the held party cannot hear the active conversation.
 
@@ -191,7 +202,7 @@ The TAPI pilot uses one Windows installation and one trusted user. Its local nam
 cargo test --locked --features headset,classic-sip
 ```
 
-The loopbacks run a local SIP/WSS server and a local SIP/TLS registrar with temporary certificates and synthetic audio. They exercise G.722, PCMA, DTMF, call waiting, audio isolation, swapping, failed consultations and SIP transfer notifications. They can run without a provider account or a headset.
+The loopbacks run a local SIP/WSS server and a local SIP/TLS registrar with temporary certificates and synthetic audio. They exercise G.722, PCMA, DTMF, call waiting, audio isolation, swapping, failed consultations and SIP transfer notifications. The conference test sends distinct tones over two encrypted dialogs, verifies what each participant hears, then splits, rejoins and disconnects one party. These tests run without a provider account or a headset.
 
 ## License
 

@@ -3,6 +3,7 @@
 #include <tapi.h>
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
 #include <wchar.h>
 
 #define TAPI_VERSION 0x00020000u
@@ -12,7 +13,7 @@ static const WCHAR provider_file[] = L"StreetblockSipTapi.tsp";
 static const WCHAR provider_name[] = L"Streetblock SIP";
 static HANDLE stop_event;
 
-typedef enum { LIST, WATCH, DIAL, HOLD, SWAP, BLIND, CONSULT } Mode;
+typedef enum { LIST, WATCH, DIAL, HOLD, SWAP, BLIND, CONSULT, CONFERENCE, MERGE } Mode;
 
 typedef struct {
     HLINEAPP app;
@@ -20,8 +21,9 @@ typedef struct {
     Mode mode;
     /* TAPI can write the handles only when it delivers LINE_REPLY. Keep
      * these buffers alive until lineShutdown, including on cancellation. */
-    HCALL calls[2];
-    DWORD states[2];
+    /* Individual parties first, then the local conference parent. */
+    HCALL calls[3];
+    DWORD states[3];
 } Probe;
 
 static int report_error(const char *action, LONG result)
@@ -98,6 +100,8 @@ static const char *call_state(DWORD_PTR state)
     case LINECALLSTATE_PROCEEDING: return "PROCEEDING";
     case LINECALLSTATE_CONNECTED: return "CONNECTED";
     case LINECALLSTATE_ONHOLD: return "ONHOLD";
+    case LINECALLSTATE_CONFERENCED: return "CONFERENCED";
+    case LINECALLSTATE_ONHOLDPENDCONF: return "ONHOLDPENDCONF";
     case LINECALLSTATE_ONHOLDPENDTRANSFER: return "ONHOLDPENDTRANSFER";
     case LINECALLSTATE_DISCONNECTED: return "DISCONNECTED";
     case LINECALLSTATE_IDLE: return "IDLE";
@@ -107,7 +111,8 @@ static const char *call_state(DWORD_PTR state)
 
 /* Only one operation is outstanding. A successful LINE_REPLY acknowledges it,
  * but the next operation also needs the right state on each affected call. */
-static int wait_step(Probe *probe, const char *action, LONG request, DWORD first, DWORD second)
+static int wait_states(Probe *probe, const char *action, LONG request, DWORD first,
+                       DWORD second, DWORD parent)
 {
     if (request < 0)
         return report_error(action, request);
@@ -117,7 +122,7 @@ static int wait_step(Probe *probe, const char *action, LONG request, DWORD first
     }
 
     HANDLE handles[] = {stop_event, probe->notification};
-    const DWORD expected[] = {first, second};
+    const DWORD expected[] = {first, second, parent};
     ULONGLONG deadline = GetTickCount64() + 120000;
     while (TRUE) {
         DWORD wait = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 500);
@@ -126,8 +131,9 @@ static int wait_step(Probe *probe, const char *action, LONG request, DWORD first
         if (wait == WAIT_FAILED)
             return report_error("WaitForMultipleObjects", (LONG)GetLastError());
         if (action && GetTickCount64() >= deadline) {
-            fprintf(stderr, "%s timed out (pending request %ld, first %s, second %s)\n",
-                    action, request, call_state(probe->states[0]), call_state(probe->states[1]));
+            fprintf(stderr, "%s timed out (pending request %ld, first %s, second %s, parent %s)\n",
+                    action, request, call_state(probe->states[0]), call_state(probe->states[1]),
+                    call_state(probe->states[2]));
             return 1;
         }
         if (wait != WAIT_OBJECT_0 + 1)
@@ -149,11 +155,15 @@ static int wait_step(Probe *probe, const char *action, LONG request, DWORD first
                         call_state(message.dwParam1), (unsigned long)call);
                 if (message.dwParam1 == LINECALLSTATE_OFFERING)
                     print_caller(call);
-                if (call == probe->calls[0])
-                    probe->states[0] = (DWORD)message.dwParam1;
-                else if (call == probe->calls[1])
-                    probe->states[1] = (DWORD)message.dwParam1;
-                else if (message.dwParam1 == LINECALLSTATE_IDLE)
+                BOOL known = FALSE;
+                for (size_t i = 0; i < ARRAYSIZE(probe->calls); ++i) {
+                    if (call && call == probe->calls[i]) {
+                        probe->states[i] = (DWORD)message.dwParam1;
+                        known = TRUE;
+                        break;
+                    }
+                }
+                if (!known && message.dwParam1 == LINECALLSTATE_IDLE)
                     lineDeallocateCall(call);
             } else if (message.dwMessageID == LINE_LINEDEVSTATE) {
                 wprintf(L"LINE_LINEDEVSTATE 0x%08lX\n", (unsigned long)(DWORD)message.dwParam1);
@@ -182,6 +192,81 @@ static int wait_step(Probe *probe, const char *action, LONG request, DWORD first
     }
 }
 
+static int wait_step(Probe *probe, const char *action, LONG request, DWORD first, DWORD second)
+{
+    return wait_states(probe, action, request, first, second, 0);
+}
+
+/* Check what TAPI itself associates with the parent, as a CRM would. */
+static int verify_conference(const HCALL *calls)
+{
+    union { LINECALLLIST list; BYTE bytes[BUF_SIZE]; } buffer = {0};
+    buffer.list.dwTotalSize = sizeof(buffer);
+    LONG result = lineGetConfRelatedCalls(calls[2], &buffer.list);
+    if (result)
+        return report_error("lineGetConfRelatedCalls", result);
+    HCALL members[3];
+    DWORD offset = buffer.list.dwCallsOffset;
+    DWORD used = buffer.list.dwUsedSize;
+    if (used > sizeof(buffer) || offset < sizeof(LINECALLLIST) || offset > used ||
+        buffer.list.dwCallsNumEntries != ARRAYSIZE(members) ||
+        buffer.list.dwCallsSize != sizeof(members) || sizeof(members) > used - offset)
+        return report_error("Expected a parent and two members", (LONG)LINEERR_OPERATIONFAILED);
+    memcpy(members, buffer.bytes + offset, sizeof(members));
+    if (members[0] != calls[2] ||
+        !((members[1] == calls[0] && members[2] == calls[1]) ||
+          (members[1] == calls[1] && members[2] == calls[0])))
+        return report_error("Unexpected conference membership", (LONG)LINEERR_OPERATIONFAILED);
+    return 0;
+}
+
+static int exercise_conference(Probe *probe, HLINE line, const WCHAR *target)
+{
+    HCALL *calls = probe->calls;
+    const DWORD member = LINECALLSTATE_CONFERENCED;
+    const DWORD pending = LINECALLSTATE_ONHOLDPENDCONF;
+    LONG request;
+    if (probe->mode == CONFERENCE) {
+        request = lineSetupConferenceW(calls[0], line, &calls[2], &calls[1], 3, NULL);
+        if (wait_states(probe, "lineSetupConferenceW", request, member,
+                        LINECALLSTATE_DIALTONE, pending))
+            return 1;
+        request = lineDialW(calls[1], target, 0);
+        if (wait_states(probe, "lineDialW", request, member, LINECALLSTATE_CONNECTED, pending))
+            return 1;
+        request = lineAddToConference(calls[2], calls[1]);
+    } else {
+        if (wait_step(probe, "lineHold", lineHold(calls[0]), LINECALLSTATE_ONHOLD, 0))
+            return 1;
+        request = lineMakeCallW(line, &calls[1], target, 0, NULL);
+        if (wait_step(probe, "lineMakeCallW (second)", request, LINECALLSTATE_ONHOLD,
+                      LINECALLSTATE_CONNECTED))
+            return 1;
+        request = lineCompleteTransfer(calls[0], calls[1], &calls[2], LINETRANSFERMODE_CONFERENCE);
+    }
+    const char *action = probe->mode == CONFERENCE ? "lineAddToConference" : "lineCompleteTransfer";
+    if (wait_states(probe, action, request, member, member, LINECALLSTATE_CONNECTED) ||
+        verify_conference(calls))
+        return 1;
+    wprintf(L"Three-way call active. Check audio in all three directions for 10 seconds.\n");
+    fflush(stdout);
+    if (WaitForSingleObject(stop_event, 10000) != WAIT_TIMEOUT || verify_conference(calls))
+        return 1;
+    if (probe->mode == MERGE) {
+        request = lineDrop(calls[2], NULL, 0);
+        return wait_states(probe, "lineDrop (conference)", request, LINECALLSTATE_IDLE,
+                           LINECALLSTATE_IDLE, LINECALLSTATE_IDLE);
+    }
+    request = lineRemoveFromConference(calls[1]);
+    if (wait_states(probe, "lineRemoveFromConference", request, LINECALLSTATE_CONNECTED,
+                    LINECALLSTATE_ONHOLD, LINECALLSTATE_IDLE))
+        return 1;
+    if (wait_step(probe, "lineDrop (held)", lineDrop(calls[1], NULL, 0),
+                  LINECALLSTATE_CONNECTED, LINECALLSTATE_IDLE))
+        return 1;
+    return wait_step(probe, "lineDrop", lineDrop(calls[0], NULL, 0), LINECALLSTATE_IDLE, 0);
+}
+
 static int exercise(Probe *probe, HLINE line, const WCHAR *number, const WCHAR *target)
 {
     HCALL *calls = probe->calls;
@@ -194,6 +279,8 @@ static int exercise(Probe *probe, HLINE line, const WCHAR *number, const WCHAR *
     if (wait_step(probe, "lineMakeCallW", request, LINECALLSTATE_CONNECTED, 0))
         return 1;
 
+    if (probe->mode == CONFERENCE || probe->mode == MERGE)
+        return exercise_conference(probe, line, target);
     if (probe->mode == BLIND)
         return wait_step(probe, "lineBlindTransferW", lineBlindTransferW(calls[0], target, 0),
                          LINECALLSTATE_IDLE, 0);
@@ -411,12 +498,18 @@ int wmain(int argc, WCHAR **argv)
         return use_line(SWAP, argv[2], argv[3]);
     if (argc == 4 && wcscmp(argv[1], L"blind") == 0)
         return use_line(BLIND, argv[2], argv[3]);
+    if (argc == 4 && wcscmp(argv[1], L"conference") == 0)
+        return use_line(CONFERENCE, argv[2], argv[3]);
+    if (argc == 4 && wcscmp(argv[1], L"merge") == 0)
+        return use_line(MERGE, argv[2], argv[3]);
     if (argc == 4 && wcscmp(argv[1], L"consult") == 0)
         return use_line(CONSULT, argv[2], argv[3]);
 
     fprintf(stderr, "Usage: tapi-probe install | uninstall ID | list | watch | dial NUMBER\n"
                     "       tapi-probe hold NUMBER | swap FIRST SECOND\n"
                     "       tapi-probe blind FIRST TARGET | consult FIRST TARGET\n"
-                    "These exercises place real calls and transfer automatically. Use test numbers.\n");
+                    "       tapi-probe conference FIRST SECOND | merge FIRST SECOND\n"
+                    "These exercises place real calls and may merge or transfer them automatically.\n"
+                    "Use test numbers only.\n");
     return 2;
 }
