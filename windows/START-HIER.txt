@@ -1,5 +1,8 @@
 Streetblock SIP für Windows x64
 
+Für Cobra wird Windows mit TAPI benötigt. Unter Wine 11.23 konnte der
+Provider im Test nicht registriert werden.
+
 1. Sipgate-Gerät vorbereiten
 
 Im Sipgate-Konto das VoIP-Gerät der Mitarbeiterin öffnen. Bei sipgate neo
@@ -15,11 +18,18 @@ https://help.sipgate.de/cloud-telefonanlage/erste-schritte/alles-fur-den-start-m
 
 2. Streetblock SIP einrichten
 
-Das ZIP vollständig entpacken. Als Windows-Benutzerin, die später damit
-telefoniert, auf „Setup.cmd“ doppelklicken. Windows kann für die erste
-Registrierung des TAPI-Providers Administratorrechte anfordern. Im Setup
+Für ein Update zuerst alle Gespräche beenden und Cobra sowie andere
+TAPI-Anwendungen schließen. Client und Provider brauchen beide Version 2
+der lokalen Verbindung. Das Setup behält die Registrierung beim Update.
+Bei einer Dateisperre die TAPI-Anwendungen schließen und das Setup
+erneut ausführen.
+
+Das ZIP vollständig entpacken. Im späteren Windows-Benutzerkonto auf
+„Setup.cmd“ doppelklicken. Windows kann für die Registrierung oder das
+Update des TAPI-Providers Administratorrechte anfordern. Im Setup
 die SIP-ID und das SIP-Passwort eingeben. Windows speichert das Passwort
-in der Anmeldeinformationsverwaltung der Benutzerin.
+in der Anmeldeinformationsverwaltung. Bei einem Update jeweils Enter
+drücken, um das vorhandene Konto und Passwort zu behalten.
 
 Nach der Einrichtung startet Streetblock SIP im Hintergrund und bei jeder
 Windows-Anmeldung. Im Startmenü stehen „Streetblock SIP“ zum Starten und
@@ -34,6 +44,28 @@ In Windows das Headset als Standardmikrofon und Standardlautsprecher wählen.
 In Cobra unter Telefonie die TAPI-Leitung „Streetblock SIP“ auswählen. Die
 Sipgate-Echonummer 10005 eignet sich für den ersten Audiotest. Danach einen
 Rückruf auf die für das Gerät eingerichtete Rufnummer annehmen.
+
+4. Zwei Gespräche und Vermitteln testen
+
+Die Live-Abnahme unter Windows und in Cobra steht noch aus. Prüft in
+Cobra, welche Aktionen verfügbar sind. Die Anlage muss zwei Gespräche
+und Vermitteln unterstützen. Nur ein Gespräch nutzt das Headset.
+Konferenzen sind noch nicht möglich.
+
+Die folgenden Tests starten echte Anrufe und laufen automatisch ab.
+Mit freier Leitung in PowerShell einen Test auswählen. ERSTE und ZWEITE
+durch eigene Testnebenstellen ersetzen.
+
+$probe = "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe"
+& $probe hold ERSTE            # Halten und zurückholen
+& $probe swap ERSTE ZWEITE     # Zwischen zwei Gesprächen wechseln
+& $probe blind ERSTE ZWEITE    # Direkt vermitteln
+& $probe consult ERSTE ZWEITE  # Bei Annahme der Rückfrage vermitteln
+
+Die ersten beiden Tests legen selbst auf. Beim Vermitteln bleiben die
+beiden Gegenstellen nach erfolgreicher Übergabe miteinander verbunden.
+
+Protokoll und Konfiguration
 
 Das Startprotokoll liegt unter
 %LOCALAPPDATA%\Streetblock\SipTapi\sip-tapi.log

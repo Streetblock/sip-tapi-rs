@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rsipstack::sip::Uri;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
@@ -49,6 +49,16 @@ pub enum Command {
     Swap {
         id: u32,
     },
+    /// Transfer the specified dialog to a number in the registered SIP domain.
+    BlindTransfer {
+        id: u32,
+        number: String,
+    },
+    /// Transfer the original party to an established consultation dialog.
+    CompleteTransfer {
+        id: u32,
+        consultation: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +88,7 @@ pub enum LocalCommand {
     Hold,
     Resume,
     Swap,
+    BlindTransfer(String),
     Calls,
     Addressed(Command),
     Dtmf(String),
@@ -98,6 +109,10 @@ pub enum Notification {
         error: anyhow::Error,
     },
     ControlError(anyhow::Error),
+    Transferred {
+        id: u32,
+        consultation: Option<u32>,
+    },
     DtmfQueued,
     DtmfReceived {
         id: u32,
@@ -105,8 +120,36 @@ pub enum Notification {
     },
 }
 
+/// Only the adapter needs an acknowledgement in addition to call events.
+/// A reply belongs to a single pipe connection and cannot reach a new client.
+pub(crate) enum Request {
+    Control {
+        command: Command,
+        reply: Option<oneshot::Sender<bool>>,
+    },
+    #[cfg(any(windows, test))]
+    Snapshot(oneshot::Sender<(Vec<Event>, broadcast::Receiver<Event>)>),
+}
+
+enum Commands {
+    Direct(mpsc::Receiver<Command>),
+    Adapter(mpsc::Receiver<Request>),
+}
+
+impl Commands {
+    async fn recv(&mut self) -> Option<Request> {
+        match self {
+            Self::Direct(queue) => queue.recv().await.map(|command| Request::Control {
+                command,
+                reply: None,
+            }),
+            Self::Adapter(queue) => queue.recv().await,
+        }
+    }
+}
+
 pub struct CallService {
-    addressed: mpsc::Receiver<Command>,
+    addressed: Commands,
     local: mpsc::Receiver<LocalCommand>,
     events: broadcast::Sender<Event>,
     stop: CancellationToken,
@@ -121,6 +164,24 @@ pub fn valid_number(value: &str) -> bool {
 impl CallService {
     pub fn new(
         addressed: mpsc::Receiver<Command>,
+        local: mpsc::Receiver<LocalCommand>,
+        events: broadcast::Sender<Event>,
+        stop: CancellationToken,
+    ) -> Self {
+        Self::from_commands(Commands::Direct(addressed), local, events, stop)
+    }
+
+    pub(crate) fn with_adapter(
+        addressed: mpsc::Receiver<Request>,
+        local: mpsc::Receiver<LocalCommand>,
+        events: broadcast::Sender<Event>,
+        stop: CancellationToken,
+    ) -> Self {
+        Self::from_commands(Commands::Adapter(addressed), local, events, stop)
+    }
+
+    fn from_commands(
+        addressed: Commands,
         local: mpsc::Receiver<LocalCommand>,
         events: broadcast::Sender<Event>,
         stop: CancellationToken,
@@ -222,6 +283,7 @@ impl CallService {
         let mut controller = Controller {
             calls: BTreeMap::new(),
             transition: None,
+            reply: None,
             events: self.events,
             notify,
             dial_host,
@@ -245,10 +307,19 @@ impl CallService {
             if let Some(job) = launch.take() {
                 workers.push(job.run(client, config, &audio, notify, &updates));
             }
-            let request = tokio::select! {
+            let (request, reply) = tokio::select! {
                 () = self.stop.cancelled() => break Ok(()),
-                Some(cmd) = self.addressed.recv() => LocalCommand::Addressed(cmd),
-                Some(cmd) = self.local.recv() => cmd,
+                Some(req) = self.addressed.recv() => match req {
+                    Request::Control { command, reply } => (LocalCommand::Addressed(command), reply),
+                    #[cfg(any(windows, test))]
+                    Request::Snapshot(reply) => {
+                        // Both actions happen on the controller's single writer
+                        // before the next request or worker update can run.
+                        let _ = reply.send((controller.snapshot(), controller.events.subscribe()));
+                        continue;
+                    }
+                },
+                Some(cmd) = self.local.recv() => (cmd, None),
                 Some(()) = workers.next(), if !workers.is_empty() => continue,
                 Some((id, change)) = progress.recv() => {
                     if guest_mode && let Update::Ended(result) = change {
@@ -277,7 +348,7 @@ impl CallService {
                 self.stop.cancel();
                 break Ok(());
             }
-            match controller.request(request, &mut local) {
+            match controller.dispatch(request, reply, &mut local) {
                 Ok(job) => launch = job,
                 Err(err) => notify(Notification::ControlError(err)),
             }
@@ -305,6 +376,8 @@ struct Slot {
 enum Action {
     Answer,
     SetHeld(bool),
+    TransferTarget,
+    Transfer(String),
     Dtmf(String),
 }
 
@@ -324,6 +397,8 @@ enum Update {
     Ringback,
     Connected,
     HoldResult(bool, Result<()>),
+    TransferTarget(Result<String>),
+    TransferResult(Result<()>),
     Ended(Result<()>),
 }
 
@@ -331,13 +406,28 @@ enum Update {
 /// call we held automatically, never one the user had explicitly parked.
 #[derive(Debug)]
 enum Transition {
-    Holding { source: u32, next: Option<Command> },
-    Starting { target: u32, previous: Option<u32> },
+    Holding {
+        source: u32,
+        next: Option<Command>,
+    },
+    Starting {
+        target: u32,
+        previous: Option<u32>,
+    },
+    Preparing {
+        original: u32,
+        consultation: u32,
+    },
+    Transferring {
+        original: u32,
+        consultation: Option<u32>,
+    },
 }
 
 struct Controller<'a> {
     calls: BTreeMap<u32, Slot>,
     transition: Option<Transition>,
+    reply: Option<oneshot::Sender<bool>>,
     events: broadcast::Sender<Event>,
     notify: &'a (dyn Fn(Notification) + Sync),
     dial_host: String,
@@ -357,6 +447,24 @@ impl Controller<'_> {
 
     fn full(&self) -> bool {
         self.calls.len() + usize::from(self.pending_dial().is_some()) >= self.limit
+    }
+
+    fn snapshot(&self) -> Vec<Event> {
+        let mut calls: Vec<_> = self.calls.values().map(|s| s.event.clone()).collect();
+        // Auto-hold reserves the outgoing ID before its worker starts. A
+        // reconnecting provider must not reissue it during that interval.
+        if let Some(Transition::Holding {
+            next: Some(Command::Dial { id, number }),
+            ..
+        }) = &self.transition
+        {
+            calls.push(Event {
+                id: *id,
+                number: number.clone(),
+                state: State::Dialing,
+            });
+        }
+        calls
     }
 
     fn publish(&self, event: Event) {
@@ -423,6 +531,35 @@ impl Controller<'_> {
         Ok(id)
     }
 
+    fn dispatch(
+        &mut self,
+        request: LocalCommand,
+        reply: Option<oneshot::Sender<bool>>,
+        local: &mut u32,
+    ) -> Result<Option<Job>> {
+        let immediate = matches!(
+            request,
+            LocalCommand::Addressed(Command::Dial { .. } | Command::Drop { .. })
+        );
+        let result = self.request(request, local);
+        if let Some(reply) = reply {
+            if immediate || result.is_err() {
+                let _ = reply.send(result.is_ok());
+            } else {
+                // All other addressed operations own the serialized transition.
+                debug_assert!(self.transition.is_some() && self.reply.is_none());
+                self.reply = Some(reply);
+            }
+        }
+        result
+    }
+
+    fn complete(&mut self, success: bool) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(success);
+        }
+    }
+
     fn request(&mut self, request: LocalCommand, local: &mut u32) -> Result<Option<Job>> {
         let cmd = match request {
             LocalCommand::Addressed(cmd) => cmd,
@@ -435,6 +572,10 @@ impl Controller<'_> {
                 };
                 Command::Dial { id, number }
             }
+            LocalCommand::BlindTransfer(number) => Command::BlindTransfer {
+                id: self.unique(Some(State::Connected))?,
+                number,
+            },
             LocalCommand::Answer => Command::Answer {
                 id: self.unique(Some(State::Offering))?,
             },
@@ -464,9 +605,7 @@ impl Controller<'_> {
                 Command::Drop { id }
             }
             LocalCommand::Calls => {
-                (self.notify)(Notification::Calls(
-                    self.calls.values().map(|s| s.event.clone()).collect(),
-                ));
+                (self.notify)(Notification::Calls(self.snapshot()));
                 return Ok(None);
             }
             LocalCommand::Dtmf(digits) => {
@@ -517,6 +656,41 @@ impl Controller<'_> {
         );
         let active = self.connected();
         match cmd {
+            Command::BlindTransfer { id, number } => {
+                ensure!(
+                    !self.dial_host.is_empty(),
+                    "Transfer requires a registered account."
+                );
+                ensure!(valid_number(&number), "Invalid transfer number.");
+                self.established(id)?;
+                self.send(
+                    id,
+                    Action::Transfer(format!("sip:{number}@{}", self.dial_host)),
+                )?;
+                self.transition = Some(Transition::Transferring {
+                    original: id,
+                    consultation: None,
+                });
+                return Ok(None);
+            }
+            Command::CompleteTransfer { id, consultation } => {
+                ensure!(id != consultation, "Choose two different calls.");
+                if active == Some(id) {
+                    self.expect(id, State::Connected)?;
+                    self.expect(consultation, State::Held)?;
+                } else {
+                    self.expect(id, State::Held)?;
+                    self.expect(consultation, State::Connected)?;
+                }
+                // Read the current dialog identifiers from the consultation
+                // worker. Neither the CLI nor TAPI supplies a raw Refer-To URI.
+                self.send(consultation, Action::TransferTarget)?;
+                self.transition = Some(Transition::Preparing {
+                    original: id,
+                    consultation,
+                });
+                return Ok(None);
+            }
             Command::Hold { id } => {
                 ensure!(active == Some(id), "Hold requires a connected call.");
                 self.hold(id, None)?;
@@ -540,6 +714,17 @@ impl Controller<'_> {
         } else {
             self.start(cmd, None)
         }
+    }
+
+    fn established(&self, id: u32) -> Result<()> {
+        let slot = self.calls.get(&id).context("Unknown call ID.")?;
+        ensure!(
+            matches!(slot.event.state, State::Connected | State::Held)
+                && !slot.stop.is_cancelled()
+                && !slot.actions.is_closed(),
+            "Transfer requires an established call."
+        );
+        Ok(())
     }
 
     fn expect(&self, id: u32, state: State) -> Result<()> {
@@ -599,6 +784,7 @@ impl Controller<'_> {
     }
 
     fn abort_transition(&mut self) {
+        self.complete(false);
         if let Some(Transition::Holding { next, .. }) = self.transition.take() {
             self.cancel_dial(next);
         }
@@ -613,12 +799,74 @@ impl Controller<'_> {
         }
     }
 
+    fn prepared(&mut self, id: u32, target: Result<String>) {
+        let Some(Transition::Preparing {
+            original,
+            consultation,
+        }) = self.transition
+        else {
+            return;
+        };
+        if consultation != id {
+            return;
+        }
+        let result = target.and_then(|uri| {
+            self.established(consultation)?;
+            self.send(original, Action::Transfer(uri))
+        });
+        if let Err(error) = result {
+            self.abort_transition();
+            (self.notify)(Notification::ControlError(error));
+            return;
+        }
+        self.transition = Some(Transition::Transferring {
+            original,
+            consultation: Some(consultation),
+        });
+    }
+
+    fn transferred(&mut self, id: u32, result: Result<()>) {
+        let Some(Transition::Transferring {
+            original,
+            consultation,
+        }) = self.transition
+        else {
+            return;
+        };
+        if original != id {
+            return;
+        }
+        self.transition = None;
+        self.complete(result.is_ok());
+        if let Err(error) = result {
+            (self.notify)(Notification::ControlError(error));
+            if consultation.is_some_and(|id| !self.calls.contains_key(&id))
+                && self.connected().is_none()
+            {
+                self.restore(Some(original));
+            }
+            return;
+        }
+
+        // Only a successful final NOTIFY authorizes us to release the dialogs.
+        // A consultation BYE may already have arrived as part of Replaces.
+        (self.notify)(Notification::Transferred { id, consultation });
+        for id in [Some(original), consultation].into_iter().flatten() {
+            if let Some(slot) = self.calls.get(&id) {
+                slot.stop.cancel();
+            }
+        }
+    }
+
     fn update(&mut self, id: u32, change: Update) -> Option<Job> {
         match change {
             Update::Ringback => self.state(id, State::Ringback),
+            Update::TransferTarget(target) => self.prepared(id, target),
+            Update::TransferResult(result) => self.transferred(id, result),
             Update::Connected | Update::HoldResult(false, Ok(())) => {
                 self.transition = None;
                 self.state(id, State::Connected);
+                self.complete(true);
             }
             Update::HoldResult(true, Ok(())) => {
                 self.state(id, State::Held);
@@ -631,13 +879,17 @@ impl Controller<'_> {
                     match self.start(cmd, previous) {
                         Ok(job) => return job,
                         Err(err) => {
+                            self.complete(false);
                             (self.notify)(Notification::ControlError(err));
                             self.restore(previous);
                         }
                     }
+                } else {
+                    self.complete(true);
                 }
             }
             Update::HoldResult(_, Err(error)) => {
+                self.complete(false);
                 (self.notify)(Notification::ControlError(error));
                 if let Some(Transition::Starting { previous, .. }) = self.transition {
                     self.transition = None;
@@ -652,8 +904,28 @@ impl Controller<'_> {
                 }
                 self.remove(id);
                 match &mut self.transition {
+                    Some(Transition::Preparing {
+                        original,
+                        consultation,
+                    }) if *original == id || *consultation == id => {
+                        // The consultation vanished before its Replaces URI
+                        // arrived. No REFER will run to restore the held leg.
+                        let remaining = if *consultation == id {
+                            *original
+                        } else {
+                            *consultation
+                        };
+                        self.abort_transition();
+                        if self.expect(remaining, State::Held).is_ok() {
+                            self.restore(Some(remaining));
+                        }
+                    }
+                    Some(Transition::Transferring { original, .. }) if *original == id => {
+                        self.abort_transition()
+                    }
                     Some(Transition::Starting { target, previous }) if *target == id => {
                         let rollback = *previous;
+                        self.complete(false);
                         self.transition = None;
                         self.restore(rollback);
                     }
@@ -664,6 +936,7 @@ impl Controller<'_> {
                     {
                         // The caller disappeared while we were holding the first call.
                         *next = Some(Command::Resume { id: *source });
+                        self.complete(false);
                     }
                     _ => {}
                 }

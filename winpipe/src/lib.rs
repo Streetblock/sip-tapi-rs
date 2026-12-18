@@ -16,7 +16,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-pub const NAME: &str = r"\\.\pipe\Streetblock.SipTapi.v1";
+pub const NAME: &str = r"\\.\pipe\Streetblock.SipTapi.v2";
 
 struct Handle(HANDLE);
 

@@ -15,7 +15,7 @@ Cobra or another TAPI application
        microphone and speakers
 ```
 
-The console handles two calls on one registered account. The Windows TAPI provider supports dialing, answering and hanging up one call at a time. For incoming calls, the provider passes along caller ID when the SIP server supplies it. The TAPI application decides how to match that number to a contact. The SIP and media code originated in [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
+The console and Windows TAPI support two calls on one registered account, with call waiting, hold, swapping and blind or attended transfer. Only one call uses the headset at a time. Conferencing is not supported. The provider passes incoming caller ID to the TAPI application for contact matching when available. The SIP and media code originated in [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
 
 ## Configure a SIP account
 
@@ -62,13 +62,17 @@ Select your headset as the default input and output device before calling. Use `
 | `hold [ID]` | Hold the connected call and suspend its microphone, playback and DTMF. |
 | `resume [ID]` | Retrieve a held call when no other call is connected. |
 | `swap [ID]` | Switch to the held call. The ID selects the destination. |
+| `blind NUMBER [ID]` | Transfer a call directly to a number in the registered SIP domain. Defaults to the connected call. |
+| `complete ORIGINAL_ID CONSULTATION_ID` | Connect the original party to the consultation party. One call must be connected and the other held. |
 | `hangup [ID]` | End a specific call or decline an offer. Defaults to the active call. |
 
 Brackets mark optional IDs. If more than one call matches, supply the ID from `calls`. A waiting call appears as `Offering` with a terminal bell. A third incoming call receives SIP 486.
 
 **Try a consultation.** Call a test extension. Once it is `Connected`, dial a second extension. The first call changes to `Held` before the second starts. After the second party answers, use `swap` to alternate. After `hangup`, use `resume` to retrieve the remaining call. If consultation setup fails, the client tries to restore the automatically held call. A call placed on hold manually stays held.
 
-Both SIP profiles require a PBX or provider that supports two calls and direction changes via SIP re-INVITE. The client offers `inactive` to hold and `sendrecv` to resume. The transport, keys and codec must remain unchanged. The microphone only switches after confirmation. The Windows background launcher retains single-call behavior until the TAPI provider supports call waiting.
+**Transfer after consultation.** Once the second party answers, check `calls`. If the original call has ID 7 and the consultation has ID 9, enter `complete 7 9`. Wait for `Transfer confirmed`. If the transfer fails, check `calls` before deciding which call to retrieve.
+
+To switch between calls on either SIP profile, the PBX or provider must allow two calls and direction changes via SIP re-INVITE. The client offers `inactive` to hold and `sendrecv` to resume. The transport, keys and codec must remain unchanged. Transfer requires SIP REFER and a successful final NOTIFY. Attended transfer also requires Replaces.
 
 Once connected, type `dtmf 123#` or a bare `#` and press Enter to send DTMF. Supported digits are `0`–`9`, `*` and `#`. The peer must negotiate RTP `telephone-event` at a clock rate supported by the selected voice codec.
 
@@ -114,16 +118,30 @@ For manual setup, put `Setup-SipTapi.ps1`, `StreetblockSip.exe`, `sip-tapi.exe`,
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup-SipTapi.ps1
 ```
 
-Setup requests elevation to register the TAPI provider. The SIP profile is saved to `%LOCALAPPDATA%\Streetblock\SipTapi\config.local.json`. It stores the SIP password in Windows Credential Manager. An explicitly set `SIP_PASSWORD` takes precedence. [Windows Credential Manager API](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew)
+Setup requests elevation to register or update the TAPI provider. The SIP profile is saved to `%LOCALAPPDATA%\Streetblock\SipTapi\config.local.json`. It stores the SIP password in Windows Credential Manager. An explicitly set `SIP_PASSWORD` takes precedence. [Windows Credential Manager API](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew)
+
+**Upgrading from an earlier release.** End all calls, close Cobra and other TAPI applications, then run **Setup.cmd** from the new package. The client and provider must both use the v2 named pipe. Setup checks the provider hash and preserves its registration when replacing the file in System32. It stops if the file is locked or the registration is ambiguous. Press Enter at both account and password prompts to keep the existing profile and credentials.
 
 **Streetblock SIP** starts the client in the background. **Streetblock SIP beenden** stops it and unregisters the SIP account. `Setup.cmd` enables startup at Windows sign-in. For manual setup, pass `-Autostart` to enable it. Run setup again to change the SIP password. The log lives at `%LOCALAPPDATA%\Streetblock\SipTapi\sip-tapi.log`. After a temporary connection failure, the background client retries with a delay of up to one minute.
 
 To test outbound TAPI with a Sipgate account, start the background client and run the following commands in PowerShell. `10005` is Sipgate's echo test number.
 
 ```powershell
-& "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe" list
-& "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe" dial 10005
+$probe = "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe"
+& $probe list
+& $probe dial 10005
 ```
+
+**Live tests.** The following commands place real calls and run automatically. Start with an idle line and replace `FIRST` and `SECOND` with test extensions you control.
+
+| PowerShell | Expected outcome |
+| --- | --- |
+| `& $probe hold FIRST` | Hold, resume and drop the call. |
+| `& $probe swap FIRST SECOND` | Hold the first call, dial the second, switch back and drop both. |
+| `& $probe blind FIRST SECOND` | Transfer the first party directly to the second number. |
+| `& $probe consult FIRST SECOND` | Dial the second party and complete the transfer as soon as they answer. |
+
+These features still need live testing on Windows and in Cobra. Check which actions Cobra exposes. During a call, ring the same line from another extension, answer the waiting call and confirm that the held party cannot hear the active conversation.
 
 ### Build and install manually
 
@@ -133,11 +151,16 @@ Build the Rust client for `x86_64-pc-windows-msvc` and the TAPI provider with CM
 cargo build --release --locked --target x86_64-pc-windows-msvc --features headset,classic-sip --bin sip-tapi
 cmake -S windows -B build/tapi -A x64
 cmake --build build/tapi --config Release
+ctest --test-dir build/tapi -C Release --output-on-failure
 ```
+
+CTest exercises the TSPI provider offline using an isolated test DLL and pipe. It places no calls and requires no provider registration.
+
+Cobra requires Windows telephony services. The direct provider test ran under Wine 11.23, where provider registration (`lineAddProviderW`) was a stub.
 
 To build the setup ZIP, place `windows/Setup.cmd`, `windows/Setup-SipTapi.ps1`, `windows/START-HIER.txt`, `windows/config.sipgate.example.json` and `target/x86_64-pc-windows-msvc/release/sip-tapi.exe` in one folder. Add `StreetblockSip.exe`, `StreetblockSipTapi.tsp` and `tapi-probe.exe` from `build/tapi/Release` and zip its contents.
 
-To register the provider by hand, run these commands from the repository root in an elevated PowerShell. Save the provider ID for uninstallation.
+For a **first installation** by hand, run these commands from the repository root in an elevated PowerShell. Save the provider ID for uninstallation. Use **Setup.cmd** for upgrades.
 
 ```powershell
 Copy-Item build/tapi/Release/StreetblockSipTapi.tsp "$env:WINDIR\System32\StreetblockSipTapi.tsp"
@@ -168,7 +191,7 @@ The TAPI pilot uses one Windows installation and one trusted user. Its local nam
 cargo test --locked --features headset,classic-sip
 ```
 
-The loopbacks run a local SIP/WSS server and a local SIP/TLS registrar with temporary certificates and synthetic audio. They exercise G.722, PCMA, DTMF, call waiting, audio isolation, swapping, failed consultations and single-call busy handling. They can run without a provider account or a headset.
+The loopbacks run a local SIP/WSS server and a local SIP/TLS registrar with temporary certificates and synthetic audio. They exercise G.722, PCMA, DTMF, call waiting, audio isolation, swapping, failed consultations and SIP transfer notifications. They can run without a provider account or a headset.
 
 ## License
 

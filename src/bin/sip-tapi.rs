@@ -65,9 +65,8 @@ async fn run() -> Result<()> {
         return credentials::store(&config.sip);
     }
     let (events, _) = broadcast::channel(32);
-    let (commands, addressed) = mpsc::channel(16);
     if let Some(destination) = cli.guest {
-        return console_service(addressed, events)
+        return CallService::new(mpsc::channel(1).1, read_console(), events, console_stop())
             .run_guest(&config, &destination, start_headset, report)
             .await;
     }
@@ -86,27 +85,18 @@ async fn run() -> Result<()> {
         }
         None => SipClient::connect(&config.sip, password, true).await?,
     };
-    if let Err(error) = cti::spawn(commands, events.clone()) {
-        client.close().await?;
-        return Err(error);
-    }
-
-    let mut service = console_service(addressed, events);
-    // The Windows background launcher has no interactive console. Until the
-    // TSP supports multiple calls, keep returning Busy Here on that path.
-    if cfg!(windows) && !io::stdin().is_terminal() {
-        service = service.single_call();
-        println!("SIP registered. Single-call TAPI mode.");
-    } else {
-        println!("SIP registered. {COMMANDS}");
-    }
+    let service = match cti::spawn(read_console(), events, console_stop()) {
+        Ok(service) => service,
+        Err(error) => {
+            client.close().await?;
+            return Err(error);
+        }
+    };
+    println!("SIP registered. {COMMANDS}");
     service.run(client, &config, start_headset, report).await
 }
 
-fn console_service(
-    addressed: mpsc::Receiver<Command>,
-    events: broadcast::Sender<Event>,
-) -> CallService {
+fn console_stop() -> CancellationToken {
     let stop = CancellationToken::new();
     let signal = stop.clone();
     tokio::spawn(async move {
@@ -114,7 +104,7 @@ fn console_service(
             signal.cancel();
         }
     });
-    CallService::new(addressed, read_console(), events, stop)
+    stop
 }
 
 fn start_headset(media: &mut Media) -> Result<impl Future<Output = Result<()>> + use<>> {
@@ -222,6 +212,10 @@ fn report(notification: Notification) {
         } => println!("Call {id}: incoming offer ended after {elapsed:.2?} ({reason})"),
         Notification::CallError { id, error } => eprintln!("Call {id}: {error:#}"),
         Notification::ControlError(error) => eprintln!("{error:#}"),
+        Notification::Transferred { id, consultation } => match consultation {
+            Some(other) => println!("Transfer confirmed for calls {id} and {other}."),
+            None => println!("Transfer confirmed for call {id}."),
+        },
         Notification::DtmfQueued => println!("DTMF queued."),
         Notification::DtmfReceived { id, .. } => println!("Call {id}: DTMF received."),
     }
@@ -241,11 +235,33 @@ fn read_console() -> mpsc::Receiver<LocalCommand> {
     receiver
 }
 
-const COMMANDS: &str = "Commands: calls, dial NUMBER, answer [ID], hold [ID], resume [ID], swap [HELD_ID], hangup [ID], dtmf DIGITS, quit";
+const COMMANDS: &str = "Commands: calls, dial NUMBER, answer [ID], hold [ID], resume [ID], swap [HELD_ID], blind NUMBER [ID], complete ORIGINAL_ID CONSULTATION_ID, hangup [ID], dtmf DIGITS, quit";
 
 fn parse_console(line: &str) -> Option<LocalCommand> {
     let mut fields = line.split_whitespace();
-    match (fields.next(), fields.next(), fields.next()) {
+    let values = (fields.next(), fields.next(), fields.next());
+    if fields.next().is_some() {
+        eprintln!("{COMMANDS}");
+        return None;
+    }
+    let id = |text: &str| text.parse::<u32>().ok().filter(|value| *value != 0);
+    match values {
+        (Some("blind"), Some(number), None) if valid_number(number) => {
+            Some(LocalCommand::BlindTransfer(number.to_owned()))
+        }
+        (Some("blind"), Some(number), Some(call)) if valid_number(number) => {
+            Some(LocalCommand::Addressed(Command::BlindTransfer {
+                id: id(call)?,
+                number: number.to_owned(),
+            }))
+        }
+        (Some("complete"), Some(original), Some(consultation)) => {
+            let (id, consultation) = (id(original)?, id(consultation)?);
+            (id != consultation).then_some(LocalCommand::Addressed(Command::CompleteTransfer {
+                id,
+                consultation,
+            }))
+        }
         (Some("dial"), Some(number), None) if valid_number(number) => {
             Some(LocalCommand::Dial(number.to_owned()))
         }
@@ -313,7 +329,30 @@ mod tests {
             Some(LocalCommand::Addressed(Command::Drop { id: 23 }))
         );
         assert_eq!(parse_console("23"), Some(LocalCommand::Dtmf("23".into())));
+        assert_eq!(
+            parse_console("blind +49123"),
+            Some(LocalCommand::BlindTransfer("+49123".into()))
+        );
+        assert_eq!(
+            parse_console("blind 123 7"),
+            Some(LocalCommand::Addressed(Command::BlindTransfer {
+                id: 7,
+                number: "123".into()
+            }))
+        );
+        assert_eq!(
+            parse_console("complete 7 9"),
+            Some(LocalCommand::Addressed(Command::CompleteTransfer {
+                id: 7,
+                consultation: 9
+            }))
+        );
         for invalid in [
+            "blind sip:123@example.org",
+            "blind 123 0",
+            "complete 7 7",
+            "complete 7 9 extra",
+            "complete 7",
             "hold 0",
             "answer -1",
             "swap 4294967296",

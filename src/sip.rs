@@ -40,6 +40,7 @@ use crate::media::Media;
 
 mod hold;
 mod tls;
+mod transfer;
 
 pub(crate) const MAX_CALLS: usize = 2;
 
@@ -148,6 +149,7 @@ struct OutgoingDialog {
 pub struct Call {
     pub media: Media,
     hold: hold::Hold,
+    transfers: transfer::Transfers,
     dialog: InviteDialog,
     states: DialogStateReceiver,
     stop: CancellationToken,
@@ -351,6 +353,14 @@ impl SipClient {
                         Method::Bye | Method::Ack | Method::Cancel => {
                             let _ = dialog.handle(&mut tx).await;
                         }
+                        Method::Notify if dialog.state().is_confirmed() => {
+                            // The dialog observer replies immediately, including to
+                            // a NOTIFY racing the REFER response. Preserve CSeq order.
+                            let _ = dialog.handle(&mut tx).await;
+                        }
+                        Method::Notify => {
+                            let _ = tx.reply(StatusCode::CallTransactionDoesNotExist).await;
+                        }
                         Method::Invite | Method::Update if dialog.state().is_confirmed() => {
                             // A re-INVITE waits for its own ACK. Keep dispatching
                             // other transactions, including BYE on either leg.
@@ -396,7 +406,9 @@ impl SipClient {
                     let status = match tx.original.method {
                         Method::Ack => continue,
                         Method::Invite => StatusCode::TemporarilyUnavailable,
-                        Method::Bye | Method::Cancel => StatusCode::CallTransactionDoesNotExist,
+                        Method::Bye | Method::Cancel | Method::Notify => {
+                            StatusCode::CallTransactionDoesNotExist
+                        }
                         Method::Options => StatusCode::OK,
                         _ => StatusCode::MethodNotAllowed,
                     };
@@ -553,12 +565,21 @@ impl SipClient {
         // OutgoingDialog still owns the slot and sends BYE if setup fails.
         let answer = sdp_text(&response.headers, response.body())?;
         media.apply_answer(answer).await?;
-        let (hold, states) = hold::Hold::observe(&sdp, answer, true, media.remote_hold(), states);
+        let transfers = transfer::Transfers::default();
+        let (hold, states) = hold::Hold::observe(
+            &sdp,
+            answer,
+            true,
+            media.remote_hold(),
+            states,
+            transfers.clone(),
+        );
         let dialog = outgoing.dialog.clone();
         let guard = DialogGuard::new(&self.dialogs, dialog.id());
         let mut call = Call {
             media,
             hold,
+            transfers,
             dialog,
             states,
             stop: self.stop.clone(),
@@ -761,16 +782,19 @@ impl OfferedCall {
             Some(answer.as_bytes().to_vec()),
         )?;
         let pending = self.pending.take().context("missing SIP offer")?;
+        let transfers = transfer::Transfers::default();
         let (hold, states) = hold::Hold::observe(
             &answer,
             &self.offer,
             false,
             media.remote_hold(),
             pending.states,
+            transfers.clone(),
         );
         let mut call = Call {
             media,
             hold,
+            transfers,
             dialog: pending.dialog,
             states,
             stop: pending.stop,
@@ -796,6 +820,25 @@ impl Call {
     pub async fn set_held(&mut self, held: bool) -> Result<()> {
         ensure!(!self.has_ended(), "the call has already ended");
         self.hold.set_held(&self.dialog, &self.media, held).await
+    }
+
+    /// Build a Refer-To URI identifying the remote side of this consultation.
+    pub fn transfer_target(&self) -> Result<String> {
+        ensure!(!self.has_ended(), "the consultation has ended");
+        transfer::target(&self.dialog)
+    }
+
+    /// Request a blind transfer to a SIP URI, or an attended transfer using
+    /// another call's transfer_target(). The caller owns teardown after success.
+    pub async fn transfer(&mut self, destination: &str) -> Result<()> {
+        ensure!(!self.has_ended(), "the call has already ended");
+        tokio::select! {
+            biased;
+            result = self.transfers.send(&self.dialog, destination) => result,
+            () = wait_dialog_end(&self.dialog, &mut self.states, &self.stop) => {
+                bail!("call ended before transfer confirmation")
+            }
+        }
     }
 
     pub fn has_ended(&self) -> bool {

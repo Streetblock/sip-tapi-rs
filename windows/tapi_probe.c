@@ -12,6 +12,18 @@ static const WCHAR provider_file[] = L"StreetblockSipTapi.tsp";
 static const WCHAR provider_name[] = L"Streetblock SIP";
 static HANDLE stop_event;
 
+typedef enum { LIST, WATCH, DIAL, HOLD, SWAP, BLIND, CONSULT } Mode;
+
+typedef struct {
+    HLINEAPP app;
+    HANDLE notification;
+    Mode mode;
+    /* TAPI can write the handles only when it delivers LINE_REPLY. Keep
+     * these buffers alive until lineShutdown, including on cancellation. */
+    HCALL calls[2];
+    DWORD states[2];
+} Probe;
+
 static int report_error(const char *action, LONG result)
 {
     fprintf(stderr, "%s failed (0x%08lX)\n", action, (unsigned long)(DWORD)result);
@@ -79,60 +91,172 @@ static const char *call_state(DWORD_PTR state)
 {
     switch (state) {
     case LINECALLSTATE_OFFERING: return "OFFERING";
+    case LINECALLSTATE_DIALTONE: return "DIALTONE";
     case LINECALLSTATE_DIALING: return "DIALING";
     case LINECALLSTATE_RINGBACK: return "RINGBACK";
+    case LINECALLSTATE_BUSY: return "BUSY";
+    case LINECALLSTATE_PROCEEDING: return "PROCEEDING";
     case LINECALLSTATE_CONNECTED: return "CONNECTED";
+    case LINECALLSTATE_ONHOLD: return "ONHOLD";
+    case LINECALLSTATE_ONHOLDPENDTRANSFER: return "ONHOLDPENDTRANSFER";
     case LINECALLSTATE_DISCONNECTED: return "DISCONNECTED";
     case LINECALLSTATE_IDLE: return "IDLE";
     default: return "OTHER";
     }
 }
 
-static int watch_messages(HLINEAPP app, HANDLE notification, HCALL outgoing, LONG request)
+/* Only one operation is outstanding. A successful LINE_REPLY acknowledges it,
+ * but the next operation also needs the right state on each affected call. */
+static int wait_step(Probe *probe, const char *action, LONG request, DWORD first, DWORD second)
 {
-    HANDLE handles[] = {stop_event, notification};
+    if (request < 0)
+        return report_error(action, request);
+    if (action) {
+        wprintf(L"%hs request %ld\n", action, request);
+        fflush(stdout);
+    }
+
+    HANDLE handles[] = {stop_event, probe->notification};
+    const DWORD expected[] = {first, second};
     ULONGLONG deadline = GetTickCount64() + 120000;
     while (TRUE) {
         DWORD wait = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 500);
         if (wait == WAIT_OBJECT_0)
-            return 0;
+            return probe->mode == WATCH || probe->mode == DIAL ? 0 : 1;
         if (wait == WAIT_FAILED)
             return report_error("WaitForMultipleObjects", (LONG)GetLastError());
-        if (outgoing && GetTickCount64() >= deadline) {
-            fprintf(stderr, "Timed out waiting for the outgoing test call to end\n");
+        if (action && GetTickCount64() >= deadline) {
+            fprintf(stderr, "%s timed out (pending request %ld, first %s, second %s)\n",
+                    action, request, call_state(probe->states[0]), call_state(probe->states[1]));
             return 1;
         }
         if (wait != WAIT_OBJECT_0 + 1)
             continue;
 
         LINEMESSAGE message;
-        while (lineGetMessage(app, &message, 0) == 0) {
+        while (lineGetMessage(probe->app, &message, 0) == 0) {
             if (message.dwMessageID == LINE_REPLY) {
                 wprintf(L"LINE_REPLY request %lu, result 0x%08lX\n",
                         (unsigned long)message.dwParam1, (unsigned long)(DWORD)message.dwParam2);
-                if (request > 0 && message.dwParam1 == (DWORD_PTR)request && message.dwParam2)
-                    return report_error("lineMakeCallW (completion)", (LONG)message.dwParam2);
+                if (request > 0 && message.dwParam1 == (DWORD_PTR)request) {
+                    if (message.dwParam2)
+                        return report_error(action, (LONG)message.dwParam2);
+                    request = 0;
+                }
             } else if (message.dwMessageID == LINE_CALLSTATE) {
                 HCALL call = (HCALL)message.hDevice;
-                wprintf(L"LINE_CALLSTATE %hs\n", call_state(message.dwParam1));
+                wprintf(L"LINE_CALLSTATE %hs (call %lu)\n",
+                        call_state(message.dwParam1), (unsigned long)call);
                 if (message.dwParam1 == LINECALLSTATE_OFFERING)
                     print_caller(call);
-                if (message.dwParam1 == LINECALLSTATE_IDLE) {
+                if (call == probe->calls[0])
+                    probe->states[0] = (DWORD)message.dwParam1;
+                else if (call == probe->calls[1])
+                    probe->states[1] = (DWORD)message.dwParam1;
+                else if (message.dwParam1 == LINECALLSTATE_IDLE)
                     lineDeallocateCall(call);
-                    if (call == outgoing)
-                        return 0;
-                }
             } else if (message.dwMessageID == LINE_LINEDEVSTATE) {
                 wprintf(L"LINE_LINEDEVSTATE 0x%08lX\n", (unsigned long)(DWORD)message.dwParam1);
+            } else if (message.dwMessageID == LINE_CLOSE) {
+                return report_error("Line closed", (LONG)LINEERR_INVALLINEHANDLE);
             }
             fflush(stdout);
         }
+        if (!action || request)
+            continue;
+        BOOL ready = TRUE;
+        for (size_t i = 0; i < ARRAYSIZE(expected); ++i) {
+            if (!expected[i] || (probe->states[i] & expected[i]))
+                continue;
+            if (expected[i] != LINECALLSTATE_IDLE &&
+                (probe->states[i] & (LINECALLSTATE_BUSY | LINECALLSTATE_SPECIALINFO |
+                                     LINECALLSTATE_DISCONNECTED | LINECALLSTATE_IDLE))) {
+                fprintf(stderr, "%s failed: call %lu reached %s\n", action,
+                        (unsigned long)probe->calls[i], call_state(probe->states[i]));
+                return 1;
+            }
+            ready = FALSE;
+        }
+        if (ready)
+            return 0;
     }
 }
 
-static int use_line(const WCHAR *number, BOOL list_only)
+static int exercise(Probe *probe, HLINE line, const WCHAR *number, const WCHAR *target)
 {
+    HCALL *calls = probe->calls;
+    if (probe->mode == WATCH)
+        return wait_step(probe, NULL, 0, 0, 0);
+
+    LONG request = lineMakeCallW(line, &calls[0], number, 0, NULL);
+    if (probe->mode == DIAL)
+        return wait_step(probe, "lineMakeCallW", request, LINECALLSTATE_IDLE, 0);
+    if (wait_step(probe, "lineMakeCallW", request, LINECALLSTATE_CONNECTED, 0))
+        return 1;
+
+    if (probe->mode == BLIND)
+        return wait_step(probe, "lineBlindTransferW", lineBlindTransferW(calls[0], target, 0),
+                         LINECALLSTATE_IDLE, 0);
+    if (probe->mode == CONSULT) {
+        DWORD parked = LINECALLSTATE_ONHOLDPENDTRANSFER | LINECALLSTATE_ONHOLD;
+        request = lineSetupTransferW(calls[0], &calls[1], NULL);
+        if (wait_step(probe, "lineSetupTransferW", request, parked, LINECALLSTATE_DIALTONE))
+            return 1;
+        if (wait_step(probe, "lineDialW", lineDialW(calls[1], target, 0),
+                      parked, LINECALLSTATE_CONNECTED))
+            return 1;
+        request = lineCompleteTransfer(calls[0], calls[1], NULL, LINETRANSFERMODE_TRANSFER);
+        return wait_step(probe, "lineCompleteTransfer", request, LINECALLSTATE_IDLE, LINECALLSTATE_IDLE);
+    }
+
+    if (wait_step(probe, "lineHold", lineHold(calls[0]), LINECALLSTATE_ONHOLD, 0))
+        return 1;
+    if (probe->mode == HOLD) {
+        if (wait_step(probe, "lineUnhold", lineUnhold(calls[0]), LINECALLSTATE_CONNECTED, 0))
+            return 1;
+    } else {
+        request = lineMakeCallW(line, &calls[1], target, 0, NULL);
+        if (wait_step(probe, "lineMakeCallW (second)", request, LINECALLSTATE_ONHOLD,
+                      LINECALLSTATE_CONNECTED))
+            return 1;
+        if (wait_step(probe, "lineSwapHold", lineSwapHold(calls[1], calls[0]),
+                      LINECALLSTATE_CONNECTED, LINECALLSTATE_ONHOLD))
+            return 1;
+        if (wait_step(probe, "lineDrop (held)", lineDrop(calls[1], NULL, 0),
+                      LINECALLSTATE_CONNECTED, LINECALLSTATE_IDLE))
+            return 1;
+    }
+    return wait_step(probe, "lineDrop", lineDrop(calls[0], NULL, 0), LINECALLSTATE_IDLE, 0);
+}
+
+/* Catch an invalid transfer or swap destination before dialing the first
+ * party. The provider also accepts separators in formatted phone numbers. */
+static BOOL valid_destination(const WCHAR *number)
+{
+    unsigned int digits = 0;
+    BOOL plus = FALSE;
+    for (size_t i = 0; i < 256; ++i) {
+        WCHAR c = number[i];
+        if (!c)
+            return digits >= 3 && digits <= 20;
+        if (c >= L'0' && c <= L'9')
+            ++digits;
+        else if (c == L'+' && !plus && !digits)
+            plus = TRUE;
+        else if (!wcschr(L" -().", c))
+            return FALSE;
+    }
+    return FALSE;
+}
+
+static int use_line(Mode mode, const WCHAR *number, const WCHAR *destination)
+{
+    if (destination && !valid_destination(destination)) {
+        fprintf(stderr, "Use a second test number with 3 to 20 digits and an optional leading +\n");
+        return 2;
+    }
     HLINEAPP app = 0;
+    Probe probe = {0};
     DWORD devices = 0;
     DWORD api = TAPI_VERSION;
     LINEINITIALIZEEXPARAMS params = {0};
@@ -152,7 +276,7 @@ static int use_line(const WCHAR *number, BOOL list_only)
         status = report_error("find Streetblock SIP line", result);
     } else {
         wprintf(L"Streetblock SIP, TAPI device %lu\n", (unsigned long)target);
-        if (!list_only) {
+        if (mode != LIST) {
             result = lineOpenW(app, target, &line, TAPI_VERSION, 0, 0, LINECALLPRIVILEGE_OWNER,
                                LINEMEDIAMODE_INTERACTIVEVOICE, NULL);
             if (result)
@@ -163,27 +287,45 @@ static int use_line(const WCHAR *number, BOOL list_only)
     if (line) {
         lineSetStatusMessages(line, LINEDEVSTATE_CONNECTED | LINEDEVSTATE_DISCONNECTED |
                                    LINEDEVSTATE_INSERVICE | LINEDEVSTATE_OUTOFSERVICE, 0);
-        LINEDEVSTATUS line_status = {0};
-        line_status.dwTotalSize = sizeof(line_status);
-        result = lineGetLineDevStatus(line, &line_status);
-        if (result) {
-            report_error("lineGetLineDevStatus", result);
-        } else {
-            wprintf(L"IPC %ls\n", (line_status.dwDevStatusFlags & LINEDEVSTATUSFLAGS_CONNECTED) ?
-                                    L"connected" : L"offline");
-        }
-
         stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (!stop_event) {
             status = report_error("CreateEventW", (LONG)GetLastError());
         } else {
-            HCALL outgoing = 0;
+            probe.app = app;
+            probe.notification = params.Handles.hEvent;
+            probe.mode = mode;
             SetConsoleCtrlHandler(on_console_event, TRUE);
-            result = number ? lineMakeCallW(line, &outgoing, number, 0, NULL) : 0;
-            if (result < 0)
-                status = report_error("lineMakeCallW", result);
-            else
-                status = watch_messages(app, params.Handles.hEvent, outgoing, result);
+            /* The provider opens its pipe on a worker thread. Give a newly
+             * initialized line time to connect, without retrying a dial. */
+            LINEDEVSTATUS line_status = {0};
+            line_status.dwTotalSize = sizeof(line_status);
+            ULONGLONG deadline = GetTickCount64() + 5000;
+            BOOL connected;
+            do {
+                result = lineGetLineDevStatus(line, &line_status);
+                connected = (line_status.dwDevStatusFlags & LINEDEVSTATUSFLAGS_CONNECTED) != 0;
+            } while (!result && !connected && mode != WATCH && GetTickCount64() < deadline &&
+                     WaitForSingleObject(stop_event, 100) == WAIT_TIMEOUT);
+            wprintf(L"IPC %ls\n", connected ? L"connected" : L"offline");
+            if (result) {
+                status = report_error("lineGetLineDevStatus", result);
+            } else if (mode != WATCH && !connected) {
+                fprintf(stderr, "Streetblock SIP is offline. Start the background client first.\n");
+                status = 1;
+            } else if (mode != WATCH && mode != DIAL &&
+                       (line_status.dwNumActiveCalls || line_status.dwNumOnHoldCalls ||
+                        line_status.dwNumOnHoldPendCalls)) {
+                fprintf(stderr, "The exercise requires an idle Streetblock SIP line\n");
+                status = 1;
+            } else {
+                status = exercise(&probe, line, number, destination);
+            }
+            for (size_t i = 0; i < ARRAYSIZE(probe.calls); ++i) {
+                if (probe.states[i] == LINECALLSTATE_IDLE)
+                    lineDeallocateCall(probe.calls[i]);
+                else if (probe.states[i] && probe.states[i] != LINECALLSTATE_DISCONNECTED)
+                    lineDrop(probe.calls[i], NULL, 0);
+            }
             SetConsoleCtrlHandler(on_console_event, FALSE);
             CloseHandle(stop_event);
         }
@@ -258,12 +400,23 @@ int wmain(int argc, WCHAR **argv)
     if (argc == 3 && wcscmp(argv[1], L"uninstall") == 0)
         return uninstall_provider(argv[2]);
     if (argc == 2 && wcscmp(argv[1], L"list") == 0)
-        return use_line(NULL, TRUE);
+        return use_line(LIST, NULL, NULL);
     if (argc == 2 && wcscmp(argv[1], L"watch") == 0)
-        return use_line(NULL, FALSE);
+        return use_line(WATCH, NULL, NULL);
     if (argc == 3 && wcscmp(argv[1], L"dial") == 0)
-        return use_line(argv[2], FALSE);
+        return use_line(DIAL, argv[2], NULL);
+    if (argc == 3 && wcscmp(argv[1], L"hold") == 0)
+        return use_line(HOLD, argv[2], NULL);
+    if (argc == 4 && wcscmp(argv[1], L"swap") == 0)
+        return use_line(SWAP, argv[2], argv[3]);
+    if (argc == 4 && wcscmp(argv[1], L"blind") == 0)
+        return use_line(BLIND, argv[2], argv[3]);
+    if (argc == 4 && wcscmp(argv[1], L"consult") == 0)
+        return use_line(CONSULT, argv[2], argv[3]);
 
-    fprintf(stderr, "Usage: tapi-probe install | uninstall ID | list | watch | dial NUMBER\n");
+    fprintf(stderr, "Usage: tapi-probe install | uninstall ID | list | watch | dial NUMBER\n"
+                    "       tapi-probe hold NUMBER | swap FIRST SECOND\n"
+                    "       tapi-probe blind FIRST TARGET | consult FIRST TARGET\n"
+                    "These exercises place real calls and transfer automatically. Use test numbers.\n");
     return 2;
 }

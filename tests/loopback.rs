@@ -2396,3 +2396,169 @@ fn registration_response(request: &Request, transport: &str) -> Result<Response>
         body: Vec::new(),
     })
 }
+
+#[tokio::test]
+async fn sip_refer_waits_for_matching_final_notify_and_keeps_failed_calls_usable() -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, config, _cert_files) = local_registrar().await?;
+        let proxy = tokio::spawn(refer_proxy(listener, acceptor));
+        let bob_config = SipConfig {
+            address: "sip:bob@example.invalid".into(),
+            auth_user: Some("bob-auth".into()),
+            ..config.clone()
+        };
+        // Register in order so the fixture can intercept only Alice's requests.
+        let alice = SipClient::connect(&config, PASSWORD.into(), true).await?;
+        let mut bob = SipClient::connect(&bob_config, PASSWORD.into(), true).await?;
+        let call = async |bob: &mut SipClient| -> Result<(Call, Call)> {
+            let (outbound, inbound) = tokio::try_join!(
+                Media::new(&[], AudioCodec::Pcmu),
+                Media::new(&[], AudioCodec::Pcmu),
+            )?;
+            tokio::try_join!(
+                alice.dial("sip:bob@example.invalid", outbound),
+                bob.answer_next(inbound),
+            )
+        };
+        let (mut original, mut peer) = call(&mut bob).await?;
+        // A peer cannot instruct our softphone to make arbitrary calls.
+        let result = peer.transfer("sip:300@example.invalid").await;
+        assert!(result.unwrap_err().to_string().contains("405"));
+        let error = original
+            .transfer("sip:300@example.invalid")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("486"), "{error}");
+        assert!(!original.has_ended() && !peer.has_ended());
+        original.set_held(true).await?;
+        assert!(peer.media.subscribe_hold().is_held());
+
+        let (mut consultation, mut other) = call(&mut bob).await?;
+        let outgoing = consultation.transfer_target()?;
+        let incoming = other.transfer_target()?;
+        assert!(outgoing.starts_with("sip:bob@example.invalid?Replaces="));
+        assert!(incoming.starts_with("sip:alice@example.invalid?Replaces="));
+        let tags = |target: &str| {
+            let (_, query) = target.split_once('?').unwrap();
+            let (_, value) = url::form_urlencoded::parse(query.as_bytes())
+                .next()
+                .unwrap();
+            let (id, tags) = value.split_once(";to-tag=").unwrap();
+            let (to, from) = tags.split_once(";from-tag=").unwrap();
+            (id.to_owned(), to.to_owned(), from.to_owned())
+        };
+        let (id, to, from) = tags(&outgoing);
+        assert_ne!(to, from);
+        assert_eq!(tags(&incoming), (id, from, to));
+        original.transfer(&outgoing).await?;
+        // The controller decides when to release both local legs.
+        assert!(!original.has_ended() && !consultation.has_ended());
+        tokio::try_join!(original.hangup(), consultation.hangup())?;
+        tokio::join!(peer.ended(), other.ended());
+        tokio::try_join!(alice.close(), bob.close())?;
+        let (addresses, replies) = proxy.await??;
+        assert_eq!(
+            addresses,
+            [
+                "<sip:300@example.invalid>".to_owned(),
+                format!("<{outgoing}>")
+            ]
+        );
+        assert_eq!(replies, [200, 481, 200, 200]);
+        Ok(())
+    })
+    .await
+    .context("REFER loopback timed out")?
+}
+
+/// Route normal calls between two existing WSS endpoints. Act as the PBX for
+/// Alice's REFERs only, without contacting any real transfer destination.
+async fn refer_proxy(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+) -> Result<(Vec<String>, Vec<u16>)> {
+    use rsipstack::sip::prelude::HeadersExt;
+
+    let (to_alice, alice_rx) = mpsc::channel(16);
+    let (from_alice, mut outgoing) = mpsc::channel(16);
+    let (to_bob, bob_rx) = mpsc::channel(16);
+    let (a, _) = listener.accept().await?;
+    let alice = tokio::spawn(proxy_endpoint(a, acceptor.clone(), from_alice, alice_rx));
+    let (b, _) = listener.accept().await?;
+    let bob = tokio::spawn(proxy_endpoint(b, acceptor, to_alice.clone(), bob_rx));
+    let mut addresses = Vec::new();
+    let mut replies = Vec::new();
+    while let Some(wire) = outgoing.recv().await {
+        match SipMessage::try_from(wire.to_text()?)? {
+            SipMessage::Request(request) if request.method == Method::Refer => {
+                let destination = request
+                    .headers
+                    .iter()
+                    .find(|h| matches!(h, Header::ReferTo(_)))
+                    .context("REFER missing Refer-To")?;
+                addresses.push(destination.value().to_owned());
+                let from = request.from_header()?.value();
+                let to = request.to_header()?.value();
+                let call = request.call_id_header()?.value();
+                let cseq = request.cseq_header()?.seq()?;
+                let accepted = Message::Text(
+                    format!(
+                        "SIP/2.0 202 Accepted\r\nVia: {}\r\nFrom: {from}\r\nTo: {to}\r\n\
+                     Call-ID: {call}\r\nCSeq: {cseq} REFER\r\nContent-Length: 0\r\n\r\n",
+                        request.via_header()?.value()
+                    )
+                    .into(),
+                );
+                let notify = |sequence: u32, event: String, state: &str, status: &str| {
+                    let body = format!("SIP/2.0 {status}\r\n");
+                    Message::Text(format!(
+                        "NOTIFY sip:alice@example.invalid SIP/2.0\r\n\
+                         Via: SIP/2.0/WSS pbx.example.invalid;branch=z9hG4bK-nt-{sequence}\r\n\
+                         Max-Forwards: 70\r\nFrom: {to}\r\nTo: {from}\r\nCall-ID: {call}\r\n\
+                         CSeq: {sequence} NOTIFY\r\nEvent: {event}\r\nSubscription-State: {state}\r\n\
+                         Content-Type: message/sipfrag;version=2.0\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()).into())
+                };
+                let done = "terminated;reason=noresource";
+                let event = format!("refer;id={cseq}");
+                if addresses.len() == 1 {
+                    to_alice.send(accepted).await?;
+                    to_alice
+                        .send(notify(
+                            500,
+                            "refer".into(),
+                            "active;expires=60",
+                            "100 Trying",
+                        ))
+                        .await?;
+                    to_alice
+                        .send(notify(
+                            501,
+                            format!("refer;id={}", cseq + 1),
+                            done,
+                            "200 OK",
+                        ))
+                        .await?;
+                    to_alice
+                        .send(notify(502, event, done, "486 Busy Here"))
+                        .await?;
+                } else {
+                    // A final notification is allowed to beat the REFER response.
+                    to_alice.send(notify(503, event, done, "200 OK")).await?;
+                    to_alice.send(accepted).await?;
+                }
+            }
+            SipMessage::Response(response)
+                if response.cseq_header()?.method()? == Method::Notify =>
+            {
+                replies.push(response.status_code.code());
+            }
+            _ => {
+                let _ = to_bob.send(wire).await;
+            }
+        }
+    }
+    assert_eq!(alice.await??, 2);
+    assert_eq!(bob.await??, 2);
+    Ok((addresses, replies))
+}

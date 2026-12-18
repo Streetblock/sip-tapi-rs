@@ -41,6 +41,7 @@ impl Hold {
         offered: bool,
         remote_held: watch::Sender<bool>,
         mut states: DialogStateReceiver,
+        transfers: super::transfer::Transfers,
     ) -> (Self, DialogStateReceiver) {
         // A call that has already negotiated a more complex SDP can still
         // continue, but cannot use this restricted renegotiation path.
@@ -60,6 +61,9 @@ impl Hold {
                     },
                 };
                 match state {
+                    DialogState::Notify(_, request, handle) => {
+                        transfers.notify(&request, handle).await;
+                    }
                     DialogState::Updated(_, request, handle) => {
                         if request.method == Method::Update && request.body.is_empty() {
                             let _ = handle.reply(StatusCode::OK).await;

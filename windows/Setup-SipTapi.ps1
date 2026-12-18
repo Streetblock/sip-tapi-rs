@@ -56,6 +56,78 @@ function Test-PilotLine {
     throw "TAPI-Leitungen konnten nicht abgefragt werden. $($result.Output)"
 }
 
+function Test-PilotRegistration {
+    # lineInitializeEx can load and lock an old TSP. Read the native x64
+    # registration without opening TAPI until the package hash matches.
+    $providerKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Telephony\Providers'
+    if (-not (Test-Path -LiteralPath $providerKey)) { return $false }
+    $providers = Get-Item -LiteralPath $providerKey
+    $found = $false
+    try {
+        foreach ($entry in $providers.GetValueNames()) {
+            if ($entry -notmatch '^ProviderFileName\d+$') { continue }
+            $path = [string] $providers.GetValue($entry)
+            if ([IO.Path]::GetFileName($path.Trim('"')) -ne $tspName) { continue }
+            if ($found -or ($path -ne $tspName -and $path -ne $systemTsp)) {
+                throw 'Die TAPI-Registrierung von Streetblock SIP ist mehrdeutig oder verweist nicht auf System32. Bitte zuerst die Installation pruefen.'
+            }
+            $found = $true
+        }
+    } finally {
+        $providers.Dispose()
+    }
+    return $found
+}
+
+function Get-PilotProviderState {
+    $registered = Test-PilotRegistration
+    $hash = $null
+    if (Test-Path -LiteralPath $systemTsp) {
+        $file = Get-Item -LiteralPath $systemTsp -Force
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "In $systemTsp wird eine regulaere Datei erwartet."
+        }
+        $hash = (Get-FileHash -LiteralPath $systemTsp -Algorithm SHA256).Hash
+        if ($hash -ne $packageHash -and -not $registered) {
+            throw "In $systemTsp liegt eine abweichende, nicht registrierte Datei. Bitte zuerst die Installation pruefen."
+        }
+    }
+    [pscustomobject]@{ Registered = $registered; Hash = $hash; Current = ($hash -eq $packageHash) }
+}
+
+function Install-PilotBinary($State) {
+    # Stage on the destination volume. Never overwrite an existing provider
+    # in place or remove/re-add its registration during an upgrade.
+    $candidate = Join-Path ([IO.Path]::GetDirectoryName($systemTsp)) ('StreetblockSipTapi.{0}.tmp' -f [Guid]::NewGuid().ToString('N'))
+    [IO.File]::Copy($sourceTsp, $candidate, $false)
+    try {
+        if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ne $packageHash) {
+            throw 'Die Kopie des TAPI-Providers stimmt nicht mit dem Installationspaket ueberein.'
+        }
+        if ($State.Hash) {
+            if (-not $State.Registered -or -not (Test-PilotRegistration)) {
+                throw 'Die Registrierung des TAPI-Providers hat sich geaendert. Setup erneut starten.'
+            }
+            $lock = [IO.File]::Open($systemTsp, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            try {
+                if ((Get-FileHash -InputStream $lock -Algorithm SHA256).Hash -ne $State.Hash) {
+                    throw 'Die installierte Provider-Datei hat sich geaendert. Setup erneut starten.'
+                }
+            } finally {
+                $lock.Dispose()
+            }
+            [IO.File]::Replace($candidate, $systemTsp, [NullString]::Value)
+            Write-Host 'Streetblock SIP wurde unter der vorhandenen TAPI-Registrierung aktualisiert.'
+        } else {
+            [IO.File]::Move($candidate, $systemTsp)
+        }
+    } catch {
+        throw "TAPI-Provider konnte nicht installiert werden. Alle TAPI-Anwendungen wie Cobra schliessen und Setup erneut starten. $($_.Exception.Message)"
+    } finally {
+        [IO.File]::Delete($candidate)
+    }
+}
+
 function Save-SipCredential([string] $Client, [string] $Config, [Security.SecureString] $Password) {
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     $bstr = [IntPtr]::Zero
@@ -143,50 +215,40 @@ function Read-WssAccount([string] $Endpoint) {
     return @{ sip = $account; audio_codecs = @('OPUS', 'PCMU', 'PCMA') }
 }
 
+if ($MachineOnly -and -not $isAdmin) {
+    throw 'Fuer -MachineOnly die PowerShell als Administrator oeffnen.'
+}
+if (-not $MachineOnly -and $isAdmin) {
+    throw 'Bitte das Setup in einer normalen PowerShell des vorgesehenen Windows-Benutzers starten.'
+}
+
+$packageHash = (Get-FileHash -LiteralPath $sourceTsp -Algorithm SHA256).Hash
+$providerState = Get-PilotProviderState
 if ($MachineOnly) {
-    if (-not $isAdmin) {
-        throw 'Fuer -MachineOnly die PowerShell als Administrator oeffnen.'
-    }
-    if (-not (Test-PilotLine)) {
-        # A registered provider can be temporarily unavailable while TAPI is reinitializing.
-        $providerKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Telephony\Providers'
-        if (Test-Path -LiteralPath $providerKey) {
-            $providers = Get-Item -LiteralPath $providerKey
-            try {
-                foreach ($entry in $providers.GetValueNames()) {
-                    if ($entry -match '^ProviderFileName\d+$' -and
-                        [IO.Path]::GetFileName([string] $providers.GetValue($entry)) -eq $tspName) {
-                        throw 'Streetblock SIP ist bereits registriert, aber die Leitung fehlt. TAPI-Anwendungen schliessen und Windows bei Bedarf neu starten.'
-                    }
-                }
-            } finally {
-                $providers.Dispose()
-            }
+    if (-not $providerState.Current) {
+        Install-PilotBinary $providerState
+        $providerState = Get-PilotProviderState
+        if (-not $providerState.Current) {
+            throw 'Die installierte TAPI-Provider-Datei stimmt nicht mit dem Installationspaket ueberein.'
         }
-        if (Test-Path -LiteralPath $systemTsp) {
-            if ((Get-FileHash -LiteralPath $systemTsp).Hash -ne (Get-FileHash -LiteralPath $sourceTsp).Hash) {
-                throw "In $systemTsp liegt eine andere Provider-Version. Vor der Registrierung die vorhandene Installation pruefen."
-            }
-        } else {
-            [IO.File]::Copy($sourceTsp, $systemTsp, $false)
+    }
+    if (-not $providerState.Registered) {
+        if (Test-PilotLine) {
+            throw 'Die Leitung Streetblock SIP existiert bereits ohne passende System32-Registrierung. Bitte die Installation pruefen.'
         }
         $result = Invoke-PilotProbe 'install'
         if ($result.Code -ne 0) {
             throw "Die TAPI-Registrierung ist fehlgeschlagen. $($result.Output)"
         }
         Write-Host $result.Output
-        if (-not (Test-PilotLine)) {
-            throw 'Streetblock SIP ist nach der Installation nicht in TAPI sichtbar.'
-        }
+    }
+    if (-not (Test-PilotLine)) {
+        throw 'Streetblock SIP ist registriert, aber die Leitung fehlt. Alle TAPI-Anwendungen schliessen und Setup erneut starten.'
     }
     return
 }
 
-if ($isAdmin) {
-    throw 'Bitte das Setup in einer normalen PowerShell des vorgesehenen Windows-Benutzers starten.'
-}
-
-if (-not (Test-PilotLine)) {
+if (-not $providerState.Registered -or -not $providerState.Current) {
     $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -MachineOnly' -f $PSCommandPath
     Write-Host 'Windows fragt jetzt nach Administratorrechten fuer den TAPI-Provider.'
@@ -196,12 +258,16 @@ if (-not (Test-PilotLine)) {
         throw 'Die Anhebung wurde nicht abgeschlossen. Bei Bedarf Setup-SipTapi.ps1 -MachineOnly in einer Administrator-PowerShell ausfuehren, danach hier erneut starten.'
     }
     try {
-        if ($elevated.ExitCode -ne 0 -or -not (Test-PilotLine)) {
-            throw 'Die TAPI-Installation war nicht erfolgreich. Die Details zeigt Setup-SipTapi.ps1 -MachineOnly in einer Administrator-PowerShell.'
+        if ($elevated.ExitCode -ne 0) {
+            throw 'Die TAPI-Installation war nicht erfolgreich. Bei gesperrtem Provider alle TAPI-Anwendungen wie Cobra schliessen und Setup erneut starten. Details zeigt Setup-SipTapi.ps1 -MachineOnly in einer Administrator-PowerShell.'
         }
     } finally {
         $elevated.Dispose()
     }
+    $providerState = Get-PilotProviderState
+}
+if (-not $providerState.Registered -or -not $providerState.Current -or -not (Test-PilotLine)) {
+    throw 'Der passende TAPI-Provider oder die Leitung fehlt. Alle TAPI-Anwendungen schliessen und Setup erneut starten.'
 }
 
 $installDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Streetblock\SipTapi'

@@ -16,7 +16,7 @@ sip-tapi ───── SIP/WSS ───── SIP-Server
     └── Standardmikrofon und Standardlautsprecher
 ```
 
-Mit einem registrierten Konto verwaltet die Konsole zwei Gespräche auf einer Leitung. Der Windows-TAPI-Provider unterstützt weiterhin ein Gespräch mit Wählen, Klingeln, Annehmen und Auflegen. Bei einem eingehenden Ruf liefert der Provider die Rufnummer an die TAPI-Anwendung, sofern der SIP-Server sie übermittelt. Die Anwendung entscheidet, ob sie dazu einen Kontakt öffnet. Der Client nimmt Gespräche manuell an und zeichnet keine Audiodaten auf. Die SIP- und Medienimplementierung stammt aus [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
+Konsole und Windows-TAPI verwalten zwei Gespräche auf einer Leitung. Sie unterstützen Anklopfen, Halten, Makeln und Vermitteln mit oder ohne Rückfrage. Nur ein Gespräch nutzt jeweils das Headset. Konferenzen sind noch nicht möglich. Die TAPI-Anwendung erhält die Rufnummer zur Kontaktzuordnung, sofern der SIP-Server sie übermittelt. Der Client nimmt Gespräche manuell an und zeichnet keine Audiodaten auf. Die SIP- und Medienimplementierung stammt aus [Streetblock/sip-voice-rs](https://github.com/Streetblock/sip-voice-rs/tree/3fe748715922bdd242133772aac87aa71b501947).
 
 ## SIP-Konto konfigurieren
 
@@ -60,13 +60,17 @@ Wähle das Headset vor dem ersten Gespräch als Standardgerät für Ein- und Aus
 | `hold [ID]` | Das verbundene Gespräch halten. Mikrofon, Wiedergabe und Tastentöne für dieses Gespräch pausieren. |
 | `resume [ID]` | Ein gehaltenes Gespräch zurückholen, wenn das Headset frei ist. |
 | `swap [ID]` | Zum gehaltenen Gespräch wechseln. Die ID bezeichnet das Ziel. |
+| `blind NUMMER [ID]` | Direkt an eine Rufnummer der registrierten SIP-Domäne vermitteln. Ohne ID gilt das verbundene Gespräch. |
+| `complete ORIGINAL_ID RÜCKFRAGE_ID` | Beide Gesprächspartner nach Rückfrage miteinander verbinden. Ein Gespräch muss verbunden und das andere gehalten sein. |
 | `hangup [ID]` | Das ausgewählte Gespräch beenden oder einen klingelnden Anruf ablehnen. Ohne ID hat das aktive Gespräch Vorrang. |
 
 Die eckigen Klammern kennzeichnen optionale IDs. Ist die Auswahl mehrdeutig, gib die ID aus `calls` an. Ein zweiter Anruf erscheint als `Offering` mit einem Signal im Terminal. Ein dritter Anruf erhält SIP 486. Ein wartender Anrufer hört das laufende Gespräch nicht.
 
 **Rückfrage ausprobieren.** Rufe eine Testnebenstelle an. Sobald `Connected` erscheint, wähle mit `dial` eine zweite Nebenstelle. Das erste Gespräch wechselt zu `Held`. Wechsle nach der Annahme mit `swap` zwischen beiden. Nach `hangup` bleibt das andere Gespräch gehalten, bis du `resume` eingibst. Scheitert der Aufbau der Rückfrage, versucht der Client das automatisch gehaltene Gespräch wiederherzustellen. Ein zuvor manuell gehaltenes Gespräch bleibt gehalten.
 
-Für beide SIP-Profile muss die Anlage zwei parallele Gespräche zulassen und das Halten per SIP-Re-INVITE unterstützen. Der Client handelt die Medienrichtung neu aus (`inactive` zum Halten, `sendrecv` zum Fortsetzen). Transport, Schlüssel und Codec müssen dabei erhalten bleiben. Das Mikrofon wechselt erst nach bestätigtem Halten. Der Windows-Hintergrundstarter bleibt bis zur Erweiterung des TAPI-Providers im Ein-Gespräch-Modus.
+**Nach Rückfrage vermitteln.** Sobald die zweite Person abhebt, prüfe die IDs mit `calls`. Hat das ursprüngliche Gespräch die ID 7 und die Rückfrage die ID 9, gib `complete 7 9` ein. Warte auf `Transfer confirmed`. Scheitert die Vermittlung, zeigt `calls`, welche Gespräche du zurückholen kannst.
+
+Zum Makeln muss die Anlage bei beiden SIP-Profilen zwei parallele Gespräche zulassen und Halten per SIP-Re-INVITE unterstützen. Der Client handelt die Medienrichtung neu aus (`inactive` zum Halten, `sendrecv` zum Fortsetzen). Transport, Schlüssel und Codec müssen erhalten bleiben. Vermitteln erfordert SIP REFER und eine abschließende Erfolgsmeldung per NOTIFY. Für die Vermittlung mit Rückfrage muss die Anlage zusätzlich Replaces unterstützen.
 
 Während eines verbundenen Gesprächs kannst du `0` bis `9`, `*` und `#` als DTMF senden. Gib zum Beispiel `#` oder `dtmf 123#` ein und drücke Enter. Die Gegenstelle muss `telephone-event` mit einem zum Sprachcodec passenden RTP-Takt aushandeln.
 
@@ -118,7 +122,9 @@ Für die manuelle Einrichtung gehören `Setup-SipTapi.ps1`, `StreetblockSip.exe`
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup-SipTapi.ps1
 ```
 
-Der Einrichter fordert Admin-Rechte für die Registrierung des TAPI-Providers an. Die Sipgate-Daten fragt er im Benutzerkonto ab. Die Konfiguration liegt unter `%LOCALAPPDATA%\Streetblock\SipTapi\config.local.json`. Der Client speichert das SIP-Passwort als generischen Eintrag in der Windows-Anmeldeinformationsverwaltung und lädt es beim Start. Eine explizit gesetzte Umgebungsvariable `SIP_PASSWORD` hat Vorrang. [Windows-Anmeldeinformationen](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew)
+Der Einrichter fordert Admin-Rechte für die Registrierung oder Aktualisierung des TAPI-Providers an. Die Sipgate-Daten fragt er im Benutzerkonto ab. Die Konfiguration liegt unter `%LOCALAPPDATA%\Streetblock\SipTapi\config.local.json`. Der Client speichert das SIP-Passwort als generischen Eintrag in der Windows-Anmeldeinformationsverwaltung und lädt es beim Start. Eine explizit gesetzte Umgebungsvariable `SIP_PASSWORD` hat Vorrang. [Windows-Anmeldeinformationen](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew)
+
+**Eine ältere Version aktualisieren.** Beende alle Gespräche, schließe Cobra und andere TAPI-Anwendungen und starte **Setup.cmd** aus dem neuen Paket. Client und Provider brauchen beide die neue Named Pipe v2. Das Setup vergleicht die Prüfsummen und behält beim Austausch der Datei in System32 die Registrierung bei. Bei einer Dateisperre oder mehrdeutiger Registrierung bricht es ab. Drücke bei den Fragen zu Konto und Passwort jeweils Enter, um Profil und Zugangsdaten zu behalten.
 
 Für einen eigenen SIP/WSS-Anbieter gib bei der Ersteinrichtung dessen `wss://`-Adresse ein. Danach fragt das Setup nach der SIP-Adresse, dem optionalen Authentifizierungsnamen und dem optionalen Registrar. Der Endpunkt muss WebRTC-Medien mit ICE und DTLS-SRTP unterstützen.
 
@@ -129,9 +135,21 @@ Nach einem vorübergehenden Verbindungsfehler meldet sich der Hintergrundclient 
 Für einen ersten ausgehenden TAPI-Test mit Sipgate starte den Client und wähle aus einer zweiten PowerShell die Echo-Testnummer `10005`.
 
 ```powershell
-& "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe" list
-& "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe" dial 10005
+$probe = "$env:LOCALAPPDATA\Streetblock\SipTapi\tapi-probe.exe"
+& $probe list
+& $probe dial 10005
 ```
+
+**Live-Tests.** Die folgenden Befehle starten echte Anrufe und laufen automatisch ab. Beginne mit einer freien Leitung und ersetze `ERSTE` und `ZWEITE` durch eigene Testnebenstellen.
+
+| PowerShell | Erwarteter Ablauf |
+| --- | --- |
+| `& $probe hold ERSTE` | Gespräch halten, zurückholen und auflegen. |
+| `& $probe swap ERSTE ZWEITE` | Erstes Gespräch halten, zweites aufbauen, zurückwechseln und beide beenden. |
+| `& $probe blind ERSTE ZWEITE` | Erstes Gespräch direkt zur zweiten Nummer vermitteln. |
+| `& $probe consult ERSTE ZWEITE` | Rückfrage aufbauen und sofort nach der Annahme vermitteln. |
+
+Der Live-Test dieser Funktionen unter Windows und in Cobra steht noch aus. Prüfe, welche Aktionen Cobra anbietet. Rufe während eines Gesprächs von einer zweiten Nebenstelle aus an und teste, ob der Anruf anklopft und die gehaltene Person das aktive Gespräch nicht hört.
 
 ### Build und manuelle Einrichtung
 
@@ -141,11 +159,16 @@ Baue den Client mit Rust für `x86_64-pc-windows-msvc` und den Provider mit CMak
 cargo build --release --locked --target x86_64-pc-windows-msvc --features headset,classic-sip --bin sip-tapi
 cmake -S windows -B build/tapi -A x64
 cmake --build build/tapi --config Release
+ctest --test-dir build/tapi -C Release --output-on-failure
 ```
+
+CTest prüft die TSPI-Schnittstelle mit einer separaten Test-DLL und einer isolierten Pipe. Der Test läuft offline ohne Provider-Registrierung und ohne echte Anrufe.
+
+Für Cobra wird die Windows-Telefonie benötigt. Unter Wine 11.23 lief der direkte Provider-Test, aber die TAPI-Funktion zur Registrierung (`lineAddProviderW`) war dort nur ein Platzhalter.
 
 Für ein Einrichtungs-ZIP kopiere `windows/Setup.cmd`, `windows/Setup-SipTapi.ps1`, `windows/START-HIER.txt`, `windows/config.sipgate.example.json`, `target/x86_64-pc-windows-msvc/release/sip-tapi.exe` und `StreetblockSip.exe`, `StreetblockSipTapi.tsp` sowie `tapi-probe.exe` aus `build/tapi/Release` in einen gemeinsamen Ordner. ZIPpe anschließend dessen Inhalt.
 
-Führe in einer administrativen PowerShell aus dem Repository die Installation aus. Notiere die vom Werkzeug ausgegebene Provider-ID für die Deinstallation.
+Für die **manuelle Erstinstallation** führe die Befehle in einer administrativen PowerShell aus dem Repository aus. Notiere die Provider-ID für die Deinstallation. Nutze für Updates **Setup.cmd**.
 
 ```powershell
 Copy-Item build/tapi/Release/StreetblockSipTapi.tsp "$env:WINDIR\System32\StreetblockSipTapi.tsp"
@@ -178,7 +201,7 @@ cargo test --locked --features headset
 
 Die Loopback-Tests verwenden einen lokalen SIP/WSS-Server und temporäre Zertifikate. Sie benötigen kein SIP-Konto. Die Tests für den Audiopfad arbeiten mit synthetischen Samples.
 
-Mit `cargo test --locked --features headset,classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS und SRTP. Die Tests prüfen unter anderem Anklopfen, getrennte Audiowege, Makeln, eine abgelehnte Rückfrage und das Besetztverhalten des Ein-Gespräch-Modus.
+Mit `cargo test --locked --features headset,classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS und SRTP. Die Tests prüfen unter anderem Anklopfen, getrennte Audiowege, Makeln, abgelehnte Rückfragen und SIP-Rückmeldungen beim Vermitteln.
 
 ## Lizenz
 

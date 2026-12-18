@@ -143,6 +143,13 @@ async fn control(
                     if call.has_ended() { return; }
                     let _ = updates.send((id, Update::HoldResult(held, result)));
                 }
+                Some(Action::TransferTarget) => {
+                    let _ = updates.send((id, Update::TransferTarget(call.transfer_target())));
+                }
+                Some(Action::Transfer(destination)) => {
+                    let result = call.transfer(&destination).await;
+                    let _ = updates.send((id, Update::TransferResult(result)));
+                }
                 Some(Action::Dtmf(digits)) => {
                     notify(match call.media.player().queue_dtmf(&digits) {
                         Ok(()) => Notification::DtmfQueued,
