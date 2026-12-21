@@ -38,8 +38,10 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{AudioCodec, IceServerConfig, SipConfig};
 use crate::media::Media;
 
-mod tls;
-pub use tls::TlsTarget;
+mod stream;
+mod target;
+mod udp;
+pub use target::{PlainTransport, SipTarget, SipTarget as TlsTarget};
 
 const REGISTER_EXPIRY: u32 = 600;
 const SIP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -62,6 +64,7 @@ impl std::error::Error for SipUnavailable {}
 enum SignalingTarget<'a> {
     Wss,
     Tls(TlsTarget<'a>),
+    Plain(PlainTransport, &'a str, u16),
 }
 
 /// Line authentication is explicit: a missing password must never select it.
@@ -84,7 +87,45 @@ impl TlsAuth {
 
 enum SignalingSocket {
     Wss(Box<SipSocket>),
-    Tls(tls::TlsSocket),
+    Stream(stream::StreamSocket),
+    Udp(udp::UdpSocket),
+}
+
+#[derive(Clone, Copy)]
+enum MediaProfile {
+    WebRtc,
+    Srtp(IpAddr),
+    Rtp(IpAddr, PlainTransport),
+}
+
+impl MediaProfile {
+    fn accepts(self, media: &Media) -> bool {
+        match self {
+            Self::WebRtc => !media.is_classic(),
+            Self::Srtp(_) => media.is_classic() && !media.is_plain_rtp(),
+            Self::Rtp(..) => media.is_plain_rtp(),
+        }
+    }
+}
+
+fn classic_flow(
+    socket: SignalingSocket,
+    local: std::net::SocketAddr,
+    transport: Transport,
+) -> Result<(SignalingSocket, SipAddr, Uri, MediaProfile)> {
+    let profile = match transport {
+        Transport::Tls => MediaProfile::Srtp(local.ip()),
+        Transport::Tcp => MediaProfile::Rtp(local.ip(), PlainTransport::Tcp),
+        Transport::Udp => MediaProfile::Rtp(local.ip(), PlainTransport::Udp),
+        _ => bail!("invalid classic SIP transport"),
+    };
+    let flow = SipAddr {
+        r#type: Some(transport),
+        addr: local.into(),
+    };
+    let mut contact = Uri::try_from(format!("sip:{local}"))?;
+    contact.params.push(Param::Transport(transport));
+    Ok((socket, flow, contact, profile))
 }
 
 pub struct SipClient {
@@ -96,7 +137,7 @@ pub struct SipClient {
     call_slot: Arc<Semaphore>,
     stop: CancellationToken,
     failure: Arc<OnceLock<String>>,
-    classic_ip: Option<IpAddr>,
+    profile: MediaProfile,
 }
 
 /// A classic SIP/TLS registration for clients that only need signaling.
@@ -162,7 +203,7 @@ pub struct OfferedCall {
     caller: String,
     offer: String,
     pending: Option<IncomingDialog>,
-    classic_ip: Option<IpAddr>,
+    profile: MediaProfile,
 }
 
 struct IncomingDialog {
@@ -236,13 +277,46 @@ impl SipClient {
         .await
     }
 
+    /// Explicit unencrypted SIP/TCP or SIP/UDP with RTP/AVP. No line authentication
+    /// and no fallback from TLS or WSS. Use only on a trusted network.
+    pub async fn connect_plain(
+        config: &SipConfig,
+        target: SipTarget<'_>,
+        transport: PlainTransport,
+        password: String,
+        receive_calls: bool,
+    ) -> Result<Self> {
+        ensure!(
+            cfg!(feature = "classic-sip"),
+            "enable the classic-sip Cargo feature"
+        );
+        ensure!(!password.is_empty(), "SIP_PASSWORD is empty");
+        let mut last_error = None;
+        for (host, port) in target.servers(transport.service()).await? {
+            // UDP connect alone cannot determine reachability. Try the next SRV
+            // target after a transport failure, never after rejected credentials.
+            match Self::open(
+                config,
+                Some(password.clone()),
+                receive_calls,
+                SignalingTarget::Plain(transport, &host, port),
+            )
+            .await
+            {
+                Err(error) if error.is::<SipUnavailable>() => last_error = Some(error),
+                result => return result,
+            }
+        }
+        Err(last_error.context("no usable SIP proxy")?)
+    }
+
     /// Create a media session matching this client's signaling profile.
     pub async fn create_media(
         &self,
         ice_servers: &[IceServerConfig],
         codecs: &[AudioCodec],
     ) -> Result<Media> {
-        create_media(self.classic_ip, ice_servers, codecs).await
+        create_media(self.profile, ice_servers, codecs).await
     }
 
     /// Open a WSS flow for outbound calls on a service that accepts guest calls.
@@ -258,8 +332,9 @@ impl SipClient {
     ) -> Result<Self> {
         let address = if password.is_some() {
             ensure!(
-                !config.address.contains("{e164}"),
-                "replace the phone number placeholder in sip.address"
+                !config.address.contains('{')
+                    && config.auth_user.as_deref() != Some("{sip_username}"),
+                "replace the placeholders in sip.address and sip.auth_user"
             );
             parse_uri(&config.address, "sip.address")?
         } else {
@@ -278,6 +353,10 @@ impl SipClient {
                 config.registrar.is_none() || registrar.auth.is_none(),
                 "sip.registrar needs a host URI"
             );
+            if let SignalingTarget::Plain(transport, ..) = target {
+                transport.validate_uri(&address)?;
+                transport.validate_uri(&registrar)?;
+            }
             registrar.auth = None;
             let credential = Credential {
                 username: identity.user.clone(),
@@ -289,7 +368,7 @@ impl SipClient {
         } else {
             None
         };
-        let (socket, flow, mut contact, classic_ip) = match target {
+        let (socket, flow, mut contact, profile) = match target {
             SignalingTarget::Wss => {
                 let socket = connect_wss(config).await?;
                 let local_addr = match socket.get_ref() {
@@ -305,24 +384,30 @@ impl SipClient {
                 };
                 let mut contact = Uri::try_from(format!("sip:{}.invalid", make_tag()))?;
                 contact.params.push(Param::Transport(Transport::Ws));
-                (SignalingSocket::Wss(Box::new(socket)), flow, contact, None)
-            }
-            SignalingTarget::Tls(target) => {
-                let socket = target.connect(config).await?;
-                let local_addr = socket.local_addr()?;
-                let flow = SipAddr {
-                    r#type: Some(Transport::Tls),
-                    addr: local_addr.into(),
-                };
-                let mut contact = Uri::try_from(format!("sip:{local_addr}"))?;
-                contact.params.push(Param::Transport(Transport::Tls));
                 (
-                    SignalingSocket::Tls(socket),
+                    SignalingSocket::Wss(Box::new(socket)),
                     flow,
                     contact,
-                    Some(local_addr.ip()),
+                    MediaProfile::WebRtc,
                 )
             }
+            SignalingTarget::Tls(target) => {
+                let socket = target.connect_tls(config).await?;
+                let local = socket.local_addr()?;
+                classic_flow(SignalingSocket::Stream(socket), local, Transport::Tls)?
+            }
+            SignalingTarget::Plain(transport, host, port) => match transport {
+                PlainTransport::Tcp => {
+                    let socket = stream::StreamSocket::plain(host, port).await?;
+                    let local = socket.local_addr()?;
+                    classic_flow(SignalingSocket::Stream(socket), local, Transport::Tcp)?
+                }
+                PlainTransport::Udp => {
+                    let socket = udp::UdpSocket::connect(host, port).await?;
+                    let local = socket.local_addr()?;
+                    classic_flow(SignalingSocket::Udp(socket), local, Transport::Udp)?
+                }
+            },
         };
         contact.auth = Some(identity.clone());
         let stop = CancellationToken::new();
@@ -340,10 +425,15 @@ impl SipClient {
             .await?,
         );
         let mut transport = TransportLayer::new(stop.clone());
-        // All SIP requests stay on the authenticated flow, including
-        // requests with a different domain or a Route/Contact received from the peer.
-        transport.outbound = Some(flow.clone());
-        transport.add_connection(connection.clone());
+        // Route all requests through the configured peer, including requests
+        // using another domain or a Route/Contact supplied by the other party.
+        if let SignalingSocket::Udp(socket) = &socket {
+            // A native UDP connection enables the stack's transaction timers.
+            socket.install(&mut transport, &stop).await?;
+        } else {
+            transport.outbound = Some(flow.clone());
+            transport.add_connection(connection.clone());
+        }
         let endpoint = EndpointBuilder::new()
             .with_user_agent("sip-voice-rs")
             .with_cancel_token(stop.clone())
@@ -371,7 +461,8 @@ impl SipClient {
                     )
                     .await
                 }
-                SignalingSocket::Tls(socket) => {
+                SignalingSocket::Udp(socket) => socket.serve(&flow_stop).await,
+                SignalingSocket::Stream(socket) => {
                     socket
                         .serve(&flow_stop, connection, incoming_tx, outgoing_rx)
                         .await
@@ -492,7 +583,7 @@ impl SipClient {
             call_slot,
             stop,
             failure,
-            classic_ip,
+            profile,
         })
     }
 
@@ -509,13 +600,16 @@ impl SipClient {
         ringback: impl FnOnce(),
     ) -> Result<Call> {
         ensure!(
-            media.is_classic() == self.classic_ip.is_some(),
+            self.profile.accepts(&media),
             "media must match the SIP profile"
         );
         let permit = Arc::clone(&self.call_slot)
             .try_acquire_owned()
             .context("a call is already active")?;
         let callee = parse_uri(destination, "destination")?;
+        if let MediaProfile::Rtp(_, transport) = self.profile {
+            transport.validate_uri(&callee)?;
+        }
         let sdp = media.offer().await?;
         let (credential, route_set) = match &self.account {
             Some(account) => (
@@ -659,7 +753,7 @@ impl SipClient {
                     guard,
                     permit,
                 }),
-                classic_ip: self.classic_ip,
+                profile: self.profile,
             };
             if let Some(pending) = &offered.pending {
                 pending.dialog.ringing(None, None)?;
@@ -753,7 +847,7 @@ impl OfferedCall {
         ice_servers: &[IceServerConfig],
         codecs: &[AudioCodec],
     ) -> Result<Media> {
-        create_media(self.classic_ip, ice_servers, codecs).await
+        create_media(self.profile, ice_servers, codecs).await
     }
 
     pub fn caller(&self) -> &str {
@@ -787,7 +881,7 @@ impl OfferedCall {
 
     pub async fn answer(mut self, media: Media) -> Result<Call> {
         ensure!(
-            media.is_classic() == self.classic_ip.is_some(),
+            self.profile.accepts(&media),
             "media must match the SIP profile"
         );
         let answer = match media.answer(&self.offer).await {
@@ -936,14 +1030,14 @@ fn dialog_end_reason(dialog: &InviteDialog, stop: &CancellationToken) -> String 
 }
 
 async fn create_media(
-    classic_ip: Option<IpAddr>,
+    profile: MediaProfile,
     ice_servers: &[IceServerConfig],
     codecs: &[AudioCodec],
 ) -> Result<Media> {
-    if let Some(ip) = classic_ip {
-        Media::classic(ip, codecs).await
-    } else {
-        Media::with_codecs(ice_servers, codecs).await
+    match profile {
+        MediaProfile::WebRtc => Media::with_codecs(ice_servers, codecs).await,
+        MediaProfile::Srtp(ip) => Media::classic(ip, codecs).await,
+        MediaProfile::Rtp(ip, _) => Media::plain_rtp(ip, codecs).await,
     }
 }
 

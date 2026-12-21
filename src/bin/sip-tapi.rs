@@ -4,15 +4,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use sip_tapi_rs::call_service::{
     CallService, Command, Event, LocalCommand, Notification, State, valid_number,
 };
-use sip_tapi_rs::config::Config;
+use sip_tapi_rs::config::{Config, SipConfig};
 use sip_tapi_rs::cti;
 use sip_tapi_rs::headset::Headset;
 use sip_tapi_rs::media::{Media, PcmIo};
-use sip_tapi_rs::sip::{SipClient, SipUnavailable, TlsAuth, TlsRegistration, TlsTarget};
+use sip_tapi_rs::sip::{
+    PlainTransport, SipClient, SipTarget, SipUnavailable, TlsAuth, TlsRegistration,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -22,23 +24,38 @@ mod credentials;
 #[derive(Parser)]
 #[command(
     version,
-    about = "SIP/WSS and SIP/TLS softphone with Windows TAPI control"
+    about = "SIP softphone with Windows TAPI control",
+    group(ArgGroup::new("classic").args(["sip_tls", "sip_tcp", "sip_udp"]).conflicts_with("guest")),
+    group(ArgGroup::new("plain").args(["sip_tcp", "sip_udp"]).requires("allow_plaintext")
+        .conflicts_with_all(["line_auth", "check_tls", "sip_tls_port"]))
 )]
 struct Cli {
     /// Path to the SIP configuration. Windows can also use the configured user profile.
     #[arg(short, long)]
     config: Option<PathBuf>,
     /// Place one direct SIP call as a guest using the configured WSS endpoint.
-    #[arg(long, value_name = "SIP_URI")]
+    #[arg(long, value_name = "SIP_URI", conflicts_with_all = ["allow_plaintext", "sip_port", "sip_tls_port", "check_tls", "line_auth", "dns_srv"])]
     guest: Option<String>,
     /// Use classic SIP/TLS with SRTP and the specified outbound proxy.
-    #[arg(long, value_name = "HOST", conflicts_with = "guest")]
+    #[arg(long, value_name = "HOST", conflicts_with_all = ["allow_plaintext", "sip_port"])]
     sip_tls: Option<String>,
+    /// Use unencrypted SIP over TCP with plain RTP audio.
+    #[arg(long, value_name = "HOST")]
+    sip_tcp: Option<String>,
+    /// Use unencrypted SIP over UDP with plain RTP audio.
+    #[arg(long, value_name = "HOST")]
+    sip_udp: Option<String>,
+    /// Explicitly allow unencrypted signaling and voice on this network.
+    #[arg(long, requires = "plain")]
+    allow_plaintext: bool,
+    /// Override the unencrypted SIP/TCP or SIP/UDP port (default 5060).
+    #[arg(long, requires = "plain")]
+    sip_port: Option<u16>,
     /// Override the classic SIP/TLS port (default 5061).
     #[arg(long, requires = "sip_tls")]
     sip_tls_port: Option<u16>,
-    /// Discover TLS servers via _sips._tcp.HOST and verify the original domain.
-    #[arg(long, requires = "sip_tls", conflicts_with = "sip_tls_port")]
+    /// Discover SRV records for the selected transport. TLS verifies the original domain.
+    #[arg(long, requires = "classic", conflicts_with_all = ["sip_tls_port", "sip_port"])]
     dns_srv: bool,
     /// Authenticate via the access line. Do not read stored credentials or SIP_PASSWORD.
     #[arg(long, requires = "sip_tls")]
@@ -82,16 +99,19 @@ async fn run() -> Result<()> {
     if cli.store_credential {
         // Setup pipes the password into stdin. Never interpret it as a phone number.
         ensure!(
-            !config.sip.address.contains("{e164}"),
-            "storing credentials requires a fixed sip.address"
+            !config.sip.address.contains('{')
+                && config.sip.auth_user.as_deref() != Some("{sip_username}"),
+            "storing credentials requires a fixed SIP identity"
         );
         return credentials::store(&config.sip);
     }
-    if !cli.check_tls && cli.guest.is_none() && config.sip.address.contains("{e164}") {
-        eprintln!("Own phone number in international format (+country code and digits):");
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        config.sip.address = number_address(&config.sip.address, input.trim())?;
+    if cli.allow_plaintext {
+        eprintln!(
+            "Warning: SIP signaling and voice are unencrypted. The proxy identity is not verified."
+        );
+    }
+    if !cli.check_tls && cli.guest.is_none() {
+        prompt_identity(&mut config.sip, io::stdin().lock())?;
     }
     let (events, _) = broadcast::channel(32);
     let (commands, addressed) = mpsc::channel(16);
@@ -113,9 +133,9 @@ async fn run() -> Result<()> {
     let client = match cli.sip_tls.as_deref() {
         Some(host) => {
             let target = if cli.dns_srv {
-                TlsTarget::Srv { domain: host }
+                SipTarget::Srv { domain: host }
             } else {
-                TlsTarget::Direct {
+                SipTarget::Direct {
                     host,
                     port: cli.sip_tls_port.unwrap_or(5061),
                 }
@@ -139,7 +159,35 @@ async fn run() -> Result<()> {
         }
         None => {
             let password = credentials::password(&config.sip)?;
-            let client = SipClient::connect(&config.sip, password, !cli.register_only).await?;
+            let plain = cli
+                .sip_tcp
+                .as_deref()
+                .map(|host| (host, PlainTransport::Tcp))
+                .or_else(|| {
+                    cli.sip_udp
+                        .as_deref()
+                        .map(|host| (host, PlainTransport::Udp))
+                });
+            let client = if let Some((host, transport)) = plain {
+                let target = if cli.dns_srv {
+                    SipTarget::Srv { domain: host }
+                } else {
+                    SipTarget::Direct {
+                        host,
+                        port: cli.sip_port.unwrap_or(5060),
+                    }
+                };
+                SipClient::connect_plain(
+                    &config.sip,
+                    target,
+                    transport,
+                    password,
+                    !cli.register_only,
+                )
+                .await?
+            } else {
+                SipClient::connect(&config.sip, password, !cli.register_only).await?
+            };
             if cli.register_only {
                 client.unregister().await?;
                 registration_confirmed();
@@ -167,6 +215,39 @@ async fn run() -> Result<()> {
             report,
         )
         .await
+}
+
+fn prompt_identity(sip: &mut SipConfig, mut input: impl BufRead) -> Result<()> {
+    let mut line = String::new();
+    if sip.address.contains("{e164}") {
+        eprintln!("Own phone number in international format (+country code and digits):");
+        input.read_line(&mut line)?;
+        sip.address = number_address(&sip.address, line.trim())?;
+    } else if sip.address.contains("{national}") {
+        eprintln!("Own phone number including area code and leading 0 (digits only):");
+        input.read_line(&mut line)?;
+        let number = line.trim();
+        ensure!(
+            number.starts_with('0') && !number.starts_with("00") && valid_number(number),
+            "expected a national number with area code and leading 0"
+        );
+        sip.address = sip.address.replace("{national}", number);
+    }
+    if sip.auth_user.as_deref() == Some("{sip_username}") {
+        eprintln!("SIP username for this number (SIP_USERNAME):");
+        line.clear();
+        input.read_line(&mut line)?;
+        let user = line.trim();
+        ensure!(
+            (1..=255).contains(&user.len())
+                && user
+                    .bytes()
+                    .all(|c| c.is_ascii_graphic() && !matches!(c, b'"' | b'\\')),
+            "invalid SIP username"
+        );
+        sip.auth_user = Some(user.to_owned());
+    }
+    Ok(())
 }
 
 fn number_address(template: &str, number: &str) -> Result<String> {
@@ -348,12 +429,83 @@ mod tests {
         }
         for flags in [
             &["--dns-srv", "--sip-tls-port", "5061"][..],
+            &["--allow-plaintext"],
+            &["--sip-port", "5060"],
             &["--check-tls", "--register-only"],
             &["--check-tls", "--receive-only"],
             &["--receive-only", "--register-only"],
         ] {
-            assert!(Cli::try_parse_from(args.into_iter().chain(flags.iter().copied())).is_err());
+            assert!(
+                Cli::try_parse_from(args.into_iter().chain(flags.iter().copied())).is_err(),
+                "unexpectedly accepted {flags:?}"
+            );
         }
+    }
+
+    #[test]
+    fn plain_sip_needs_consent_and_cannot_mix_transports() {
+        for option in ["--sip-tcp", "--sip-udp"] {
+            let args = ["sip-tapi", option, "example.invalid", "--allow-plaintext"];
+            assert!(Cli::try_parse_from(&args[..3]).is_err());
+            for flag in ["--register-only", "--receive-only", "--dns-srv"] {
+                assert!(Cli::try_parse_from(args.into_iter().chain([flag])).is_ok());
+            }
+            for flags in [
+                &["--sip-tls", "example.invalid"][..],
+                &["--guest", "sip:guest@example.invalid"],
+                &["--line-auth"],
+                &["--check-tls"],
+                &["--sip-tls-port", "5061"],
+                &["--dns-srv", "--sip-port", "5060"],
+            ] {
+                assert!(
+                    Cli::try_parse_from(args.into_iter().chain(flags.iter().copied())).is_err()
+                );
+            }
+        }
+        assert!(
+            Cli::try_parse_from([
+                "sip-tapi",
+                "--sip-udp",
+                "x",
+                "--sip-tcp",
+                "y",
+                "--allow-plaintext"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["sip-tapi", "--allow-plaintext"]).is_err());
+        assert!(Cli::try_parse_from(["sip-tapi", "--sip-port", "5060"]).is_err());
+    }
+
+    #[test]
+    fn national_account_separates_phone_number_and_digest_username() -> Result<()> {
+        let config: Config = serde_json::from_str(include_str!("../../config.dg.example.json"))?;
+        let mut sip = config.sip.clone();
+        let mut input = &b"030123456\naccount42\nanswer\n"[..];
+        prompt_identity(&mut sip, &mut input)?;
+        assert_eq!(sip.address, "sip:030123456@dg.voip.dg-w.de");
+        assert_eq!(sip.auth_user.as_deref(), Some("account42"));
+        assert_eq!(input, b"answer\n");
+        for bad in ["+4930123", "004930123", "030 123", "123", "030@bad", ""] {
+            assert!(
+                prompt_identity(
+                    &mut config.sip.clone(),
+                    format!("{bad}\naccount42\n").as_bytes()
+                )
+                .is_err()
+            );
+        }
+        for bad in ["", "a b", "a\"b", "a\\b", "user\rname"] {
+            assert!(
+                prompt_identity(
+                    &mut config.sip.clone(),
+                    format!("030123\n{bad}\n").as_bytes()
+                )
+                .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

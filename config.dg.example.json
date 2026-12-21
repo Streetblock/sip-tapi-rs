@@ -1,0 +1,8 @@
+{
+  "sip": {
+    "address": "sip:{national}@dg.voip.dg-w.de",
+    "registrar": "sip:dg.voip.dg-w.de",
+    "auth_user": "{sip_username}"
+  },
+  "audio_codecs": ["G722", "PCMA"]
+}

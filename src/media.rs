@@ -45,7 +45,7 @@ use crate::config::{AudioCodec, IceServerConfig};
 mod classic;
 mod dtmf;
 
-use classic::{ClassicConnection, ClassicMedia};
+use classic::{ClassicConnection, ClassicMedia, ClassicProfile};
 use dtmf::DtmfReceiver;
 
 pub const PHONE_RATE: usize = 8_000;
@@ -400,7 +400,19 @@ impl Media {
     }
 
     pub(crate) async fn classic(ip: IpAddr, codecs: &[AudioCodec]) -> Result<Self> {
-        let media = ClassicMedia::bind(ip, codecs).await?;
+        Self::direct_audio(ip, codecs, ClassicProfile::SdesSrtp).await
+    }
+
+    pub(crate) async fn plain_rtp(ip: IpAddr, codecs: &[AudioCodec]) -> Result<Self> {
+        Self::direct_audio(ip, codecs, ClassicProfile::PlainRtp).await
+    }
+
+    async fn direct_audio(
+        ip: IpAddr,
+        codecs: &[AudioCodec],
+        profile: ClassicProfile,
+    ) -> Result<Self> {
+        let media = ClassicMedia::bind(ip, codecs, profile).await?;
         let (state, peer) = watch::channel(PeerConnectionState::New);
         let (_, ice) = watch::channel(IceConnectionState::Unspecified);
         let (_, dtls) = watch::channel(DtlsTransportState::Unspecified);
@@ -421,6 +433,11 @@ impl Media {
             MediaTransport::WebRtc { .. } => false,
             MediaTransport::Classic { .. } => true,
         }
+    }
+
+    pub(crate) fn is_plain_rtp(&self) -> bool {
+        matches!(&self.transport, MediaTransport::Classic { media, .. }
+            if media.profile == ClassicProfile::PlainRtp)
     }
 
     fn with_transport(
@@ -961,7 +978,7 @@ impl Media {
             ensure!(
                 !self.stop.is_cancelled()
                     && *self.states.peer.borrow() == PeerConnectionState::Connected,
-                "the classic SRTP media has no negotiated transport"
+                "classic SIP media has no negotiated transport"
             );
             return Ok(());
         }
@@ -1020,7 +1037,12 @@ impl Media {
         let peer = match &self.transport {
             MediaTransport::WebRtc { peer, .. } => peer,
             MediaTransport::Classic { .. } => {
-                return format!("classic SDES-SRTP, peer={:?}", *self.states.peer.borrow());
+                let profile = if self.is_plain_rtp() {
+                    "unencrypted RTP"
+                } else {
+                    "SDES-SRTP"
+                };
+                return format!("classic {profile}, peer={:?}", *self.states.peer.borrow());
             }
         };
         let local = peer.local_description().await;

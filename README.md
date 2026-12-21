@@ -2,7 +2,7 @@
 
 [Deutsch](README.de.md)
 
-A Rust softphone for SIP over secure WebSockets (WSS) or SIP/TLS. On Windows, the included TAPI service provider exposes a phone line to applications such as Cobra. On Ubuntu, the same softphone runs from a terminal. Calls use the computer's default microphone and speakers.
+A Rust softphone for SIP over WSS, TLS, TCP or UDP. On Windows, the included TAPI service provider exposes a phone line to applications such as Cobra. On Ubuntu, the same softphone runs from a terminal. Calls use the computer's default microphone and speakers.
 
 ```text
 Cobra or another TAPI application
@@ -24,6 +24,7 @@ The client handles one active call. You can dial, answer and hang up from the co
 | SIP/WSS | [config.example.json](config.example.json) | A provider or PBX that supports WebRTC with ICE and DTLS-SRTP |
 | SIP/TLS | [config.g722-tls.example.json](config.g722-tls.example.json) | A reachable TLS proxy and SDES-SRTP, with G.722 for the example below |
 | SIP/TLS with DNS discovery | [config.telekom.example.json](config.telekom.example.json) | A provider that publishes TLS SRV records. This example uses a German Telekom fixed line with line authentication. |
+| SIP/UDP or SIP/TCP | [config.dg.example.json](config.dg.example.json) | Explicitly enabled unencrypted SIP and RTP for a compatible provider or PBX |
 
 For WSS, copy `config.example.json` to `config.local.json`. Set `sip.wss_url` to your provider's WebSocket endpoint and `sip.address` to your own SIP account URI. Set `sip.auth_user` when the authentication name differs from the SIP user. Set `sip.registrar` to a host URI such as `sip:registrar.example.net` when the registrar differs from the account domain.
 
@@ -82,7 +83,7 @@ Replace `pbx.example.net` after `--sip-tls` with your TLS proxy hostname. The de
 
 The TLS profile offers G.722 and PCMA as configured. PCMA is available with the default codec settings. To offer G.722 first with PCMA as a fallback, use `"audio_codecs": ["G722", "PCMA"]` in place of `audio_codec`. The profile advertises the local address of the TLS connection in SDP and sends SRTP to the negotiated UDP endpoints. Ensure the PBX and client have a reachable media path.
 
-The `classic-sip` feature limits tracing to INFO and above. The SIP library's DEBUG and TRACE levels can include complete SIP messages with SDES keys. [Sipgate device configuration](https://help.sipgate.de/cloud-telefonanlage/erste-schritte/konfigurationsanleitungen/konfiguration-von-endgeraeten)
+The `classic-sip` feature limits tracing to WARN and ERROR. At INFO and below, the SIP library can include complete messages and sensitive data in logs. [Sipgate device configuration](https://help.sipgate.de/cloud-telefonanlage/erste-schritte/konfigurationsanleitungen/konfiguration-von-endgeraeten)
 
 ### Check a SIP account and receive calls
 
@@ -91,8 +92,8 @@ The CLI supports three separate checks. Pick one mode per run.
 | Mode | What happens |
 | --- | --- |
 | `--check-tls` | Connects to the TLS server and verifies its certificate. No SIP request is sent. |
-| `--register-only` | Registers over TLS or WSS and immediately unregisters this client's contact. Both requests must return 200 OK. This does not test audio. |
-| `--receive-only` | Checks the default audio output and waits for you to answer incoming calls. Microphone capture, dialing and CTI are disabled. Works over TLS or WSS. |
+| `--register-only` | Registers using the selected transport and immediately unregisters this client's contact. Both requests must return 200 OK. This does not test audio. |
+| `--receive-only` | Checks the default audio output and waits for you to answer incoming calls. Microphone capture, dialing and CTI are disabled. |
 
 With `--sip-tls DOMAIN --dns-srv`, the client looks up `_sips._tcp.DOMAIN`, tries targets by priority and weight, and verifies the certificate against the original domain. Omit `--sip-tls-port` in this mode. If the provider authenticates your internet line, `--line-auth` explicitly uses an empty password and ignores saved credentials. These options work independently.
 
@@ -112,6 +113,24 @@ target/release/sip-tapi --config config.telekom.example.json --sip-tls tel.t-onl
 ```
 
 With `{e164}` in `sip.address`, the CLI prompts for your international number before registration and leaves the file unchanged. After `SIP registered`, call the number from a second phone. Type `answer` and press Enter. To send a single key when prompted, use `dtmf 1`. Type `hangup` to end the call and `quit` to unregister. The client does not record audio.
+
+### Deutsche Glasfaser and other providers using SIP/UDP or SIP/TCP
+
+**Signaling and voice are unencrypted in these profiles.** The client cannot verify the proxy identity. WSS and TLS never fall back to plaintext.
+
+The [Deutsche Glasfaser example](config.dg.example.json) uses `dg.voip.dg-w.de`. Check the registrar for your contract. For direct registration, use the SIP credentials the router uses for that number. Select the ported number under “Meine Telefonie” → “Meine Rufnummern” in [MeinDG](https://www.deutsche-glasfaser.de/sip-daten). Registering a second device can disrupt calls to the router. A local extension on a PBX uses its own credentials and local registrar.
+
+After building with `headset,classic-sip`, use the [launcher](examples/dg.sh) to register and remove this client's contact (`test`) or wait for an incoming call (`empfang`). The launcher defaults to UDP. Pass `tcp` as the second argument to select TCP.
+
+```bash
+bash examples/dg.sh test
+bash examples/dg.sh empfang
+bash examples/dg.sh test tcp
+```
+
+Enter your SIP password at the hidden prompt, your national phone number including area code and leading zero without spaces, then your SIP username. The launcher passes the password in `SIP_PASSWORD`. The client replaces `{national}` and `{sip_username}` in memory. Call from another phone to test reception. After `quit`, check that your router still receives calls. [DG router manual](https://www.deutsche-glasfaser.de/fileadmin/content/pdf/downloads/anleitungen/handbuch_eigener_router.pdf#page=8) · [Auerswald account settings](https://www.auerswald.de/de/support/faq/)
+
+For a different provider, combine `--sip-udp HOST` or `--sip-tcp HOST` with `--allow-plaintext`. The default port is `5060`. Choose `--sip-port PORT` to override it or `--dns-srv` to discover `_sip._udp` or `_sip._tcp` records. The UDP client accepts SIP only from its selected proxy. RTP/AVP with G.722 or PCMA requires reachable UDP media endpoints. NAT or a separate inbound proxy can prevent reception even after a successful registration.
 
 ## Windows and TAPI
 
@@ -177,7 +196,7 @@ The TAPI pilot uses one Windows installation and one trusted user. Its local nam
 cargo test --locked --features headset,classic-sip
 ```
 
-The loopbacks run a local SIP/WSS server and a local SIP/TLS registrar with temporary certificates and synthetic audio. They exercise G.722, PCMA and DTMF. They can run without a provider account or a headset.
+The loopbacks run a local SIP/WSS server and a local SIP/TLS registrar with temporary certificates and synthetic audio. They exercise G.722, PCMA and DTMF. A separate TCP-to-UDP call tests Digest registration, retransmission after packet loss, plain RTP and deregistration. They can run without a provider account or a headset.
 
 ## License
 

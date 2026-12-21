@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-Ein Rust-Softphone für SIP über WebSocket Secure (WSS) oder SIP/TLS. Unter Windows stellt ein TAPI-Service-Provider der angebundenen Anwendung eine Telefonleitung bereit. Das Gespräch läuft über Mikrofon und Lautsprecher des Rechners. Ubuntu unterstützt denselben SIP-Client mit Konsolensteuerung.
+Ein Rust-Softphone für SIP über WSS, TLS, TCP oder UDP. Unter Windows stellt ein TAPI-Service-Provider der angebundenen Anwendung eine Telefonleitung bereit. Das Gespräch läuft über Mikrofon und Lautsprecher des Rechners. Ubuntu unterstützt denselben SIP-Client mit Konsolensteuerung.
 
 ```text
 Cobra oder andere TAPI-Anwendung
@@ -11,8 +11,8 @@ Cobra oder andere TAPI-Anwendung
 StreetblockSipTapi.tsp
            │ lokale Named Pipe
            ▼
-sip-tapi ───── SIP/WSS ───── SIP-Server
-    │          WebRTC / DTLS-SRTP
+sip-tapi ───── SIP ───── SIP-Server
+    │          WebRTC, SRTP oder RTP
     └── Standardmikrofon und Standardlautsprecher
 ```
 
@@ -87,7 +87,7 @@ Das Profil verwendet die lokale IP der TLS-Verbindung im SDP und sendet SRTP an 
 
 Im Sipgate-Pilot unter Windows hinter NAT funktionierte die ausgehende Cobra-Klickwahl. Beim Rückruf zeigte Cobra die Rufnummer an, übertrug A-law-Audio in beide Richtungen und gab die Leitung nach dem Auflegen wieder frei. Im Echotest `10005` begann die Wiedergabe des Testsatzes direkt nach der Raute.
 
-Das Feature begrenzt `tracing` auf INFO und höher. Die verwendete SIP-Bibliothek kann bei DEBUG und TRACE ganze SIP-Nachrichten einschließlich der SDES-Schlüssel ausgeben.
+Das Feature `classic-sip` begrenzt `tracing` auf WARN und ERROR. Bei INFO und darunter kann die SIP-Bibliothek ganze Nachrichten einschließlich sensibler Daten ausgeben.
 
 ### Anschluss und eingehende Anrufe prüfen
 
@@ -96,8 +96,8 @@ Wähle pro Start einen der drei Modi.
 | Modus | Ablauf |
 | --- | --- |
 | `--check-tls` | Prüft TLS-Verbindung und Zertifikat. Der Client sendet keine SIP-Anfrage. |
-| `--register-only` | Meldet die Nummer über TLS oder WSS an und entfernt sofort wieder den eigenen Kontakt. Beide Anfragen müssen mit 200 OK bestätigt werden. Audio wird dabei noch nicht geprüft. |
-| `--receive-only` | Prüft die Standardausgabe und wartet auf die manuelle Annahme eines Anrufs. Mikrofon, ausgehende Wahl und CTI bleiben aus. Funktioniert mit TLS oder WSS. |
+| `--register-only` | Meldet die Nummer über das gewählte Profil an und entfernt sofort wieder den eigenen Kontakt. Beide Anfragen müssen mit 200 OK bestätigt werden. Audio wird dabei noch nicht geprüft. |
+| `--receive-only` | Prüft die Standardausgabe und wartet auf die manuelle Annahme eines Anrufs. Mikrofon, ausgehende Wahl und CTI bleiben aus. |
 
 Mit `--sip-tls DOMAIN --dns-srv` sucht der Client unter `_sips._tcp.DOMAIN` nach Servern, berücksichtigt Priorität und Gewicht und prüft das Zertifikat gegen die ursprüngliche Domain. Der Port kommt aus dem DNS-Eintrag. Lass daher `--sip-tls-port` weg. Bei einer Anmeldung über die eigene Leitung setzt `--line-auth` ausdrücklich ein leeres Passwort und ignoriert gespeicherte Zugangsdaten. Die beiden Optionen sind unabhängig voneinander nutzbar.
 
@@ -117,6 +117,24 @@ target/release/sip-tapi --config config.telekom.example.json --sip-tls tel.t-onl
 ```
 
 Bei `{e164}` in `sip.address` fragt die Konsole vor der Anmeldung nach der eigenen Rufnummer im internationalen Format mit `+`. Die Datei bleibt unverändert. Sobald `SIP registered` erscheint, vom Handy aus anrufen und mit `answer` und Enter abheben. `dtmf 1` sendet bei Bedarf eine einzelne Taste. Mit `hangup` auflegen und mit `quit` abmelden. Der Client zeichnet keine Audiodaten auf.
+
+### Deutsche Glasfaser und andere Anbieter mit SIP über UDP oder TCP
+
+**Bei diesen Profilen sind Signalisierung und Sprache unverschlüsselt.** Der Client prüft die Identität des Servers nicht. WSS und TLS bleiben verschlüsselt und wechseln bei Fehlern nie automatisch zu UDP oder TCP.
+
+Das [DG-Beispiel](config.dg.example.json) verwendet `dg.voip.dg-w.de`. Prüfe, ob der Registrar zu deinem Vertrag passt. Bei einer direkten Anmeldung verwendest du die SIP-Daten, die auch der Router für diese Nummer nutzt. Wähle in [MeinDG](https://www.deutsche-glasfaser.de/sip-daten) unter „Meine Telefonie“ → „Meine Rufnummern“ die **portierte** Nummer. Eine zweite Anmeldung kann die Erreichbarkeit am Router beeinträchtigen. Für ein lokales IP-Telefon an einer Telefonanlage brauchst du eigene Nebenstellen-Daten und den lokalen Registrar.
+
+Nach dem Build mit `headset,classic-sip` kannst du die [Starthilfe](examples/dg.sh) ausführen. `test` meldet den Client kurz an und entfernt seinen Kontakt. `empfang` wartet auf einen Anruf. Lass den zweiten Parameter weg für UDP oder setze ihn ausdrücklich auf `tcp`.
+
+```bash
+bash examples/dg.sh test
+bash examples/dg.sh empfang
+bash examples/dg.sh test tcp
+```
+
+Gib zuerst das SIP-Passwort verdeckt ein, dann die Festnetznummer mit Vorwahl und führender Null ohne Leerzeichen und zuletzt den SIP-Benutzernamen. Das Skript übergibt das Passwort in `SIP_PASSWORD` an den Client. Die Platzhalter `{national}` und `{sip_username}` werden nur im Speicher ersetzt. Teste den Empfang mit einem normalen Anruf vom Handy und prüfe nach `quit`, ob das Telefon am Router wieder klingelt. [DG-Handbuch für eigene Router](https://www.deutsche-glasfaser.de/fileadmin/content/pdf/downloads/anleitungen/handbuch_eigener_router.pdf#page=8) · [Auerswald, DG-Kontoeinstellungen](https://www.auerswald.de/de/support/faq/)
+
+Für andere Anbieter wähle `--sip-udp HOST` oder `--sip-tcp HOST` zusammen mit `--allow-plaintext`. Der Standardport ist `5060`. Verwende optional `--sip-port PORT` oder `--dns-srv` für `_sip._udp` bzw. `_sip._tcp`. Der UDP-Client akzeptiert SIP nur vom gewählten Proxy. Für RTP/AVP mit G.722 oder PCMA müssen die ausgehandelten UDP-Endpunkte erreichbar sein. NAT oder ein abweichender Proxy für eingehende Rufe können den Empfang trotz erfolgreicher Anmeldung verhindern.
 
 ## Unter Windows
 
@@ -188,7 +206,7 @@ cargo test --locked --features headset
 
 Die Loopback-Tests verwenden einen lokalen SIP/WSS-Server und temporäre Zertifikate. Sie benötigen kein SIP-Konto. Die Tests für den Audiopfad arbeiten mit synthetischen Samples.
 
-Mit `cargo test --locked --features classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS und SRTP.
+Mit `cargo test --locked --features classic-sip` laufen zusätzlich G.722- und PCMA-Anrufe über lokales SIP/TLS mit SRTP sowie ein TCP-zu-UDP-Anruf mit RTP und einem absichtlich verlorenen REGISTER-Paket.
 
 ## Lizenz
 

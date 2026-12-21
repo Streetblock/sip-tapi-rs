@@ -1,4 +1,4 @@
-//! One direct audio stream over SDES-SRTP with separate RTP and RTCP sockets.
+//! Direct audio with separate RTP and RTCP sockets. The signaling profile fixes media security.
 
 use std::collections::BTreeSet;
 use std::io::{Cursor, ErrorKind};
@@ -34,7 +34,23 @@ const MAX_PACKET_SIZE: usize = 1500;
 const MAX_SSRC_CANDIDATES: usize = 8;
 const REPORT_PERIOD: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClassicProfile {
+    SdesSrtp,
+    PlainRtp,
+}
+
+impl ClassicProfile {
+    fn protocol(self) -> &'static str {
+        match self {
+            Self::SdesSrtp => MEDIA_PROFILE,
+            Self::PlainRtp => "RTP/AVP",
+        }
+    }
+}
+
 pub(super) struct ClassicMedia {
+    pub(super) profile: ClassicProfile,
     sockets: Arc<MediaSockets>,
     id: u64,
     ssrc: u32,
@@ -51,7 +67,7 @@ struct MediaSockets {
 
 enum Negotiation {
     New,
-    Offered(SrtpDescription),
+    Offered(Option<SrtpDescription>),
     Complete,
 }
 
@@ -61,7 +77,7 @@ pub(super) struct ClassicConnection {
     cname: bytes::Bytes,
     audio: AudioNegotiation,
     dtmf: Option<(u8, u16)>,
-    crypto: Mutex<Protection>,
+    crypto: Option<Mutex<Protection>>,
     sent: Mutex<Option<SentRtp>>,
 }
 
@@ -87,13 +103,17 @@ struct SentRtp {
 struct RemoteMedia {
     rtp: SocketAddr,
     rtcp: SocketAddr,
-    crypto: SrtpDescription,
+    crypto: Option<SrtpDescription>,
     audio: AudioNegotiation,
     dtmf: Option<(u8, u16)>,
 }
 
 impl ClassicMedia {
-    pub(super) async fn bind(ip: IpAddr, codecs: &[AudioCodec]) -> Result<Self> {
+    pub(super) async fn bind(
+        ip: IpAddr,
+        codecs: &[AudioCodec],
+        profile: ClassicProfile,
+    ) -> Result<Self> {
         ensure!(
             is_unicast(ip),
             "classic media needs a local unicast IP address"
@@ -118,6 +138,7 @@ impl ClassicMedia {
             .fill(&mut random)
             .map_err(|_| anyhow::anyhow!("could not initialize classic media identifiers"))?;
         Ok(Self {
+            profile,
             sockets: Arc::new(MediaSockets::bind(ip).await?),
             id: u64::from_be_bytes(random[..8].try_into()?),
             ssrc: u32::from_be_bytes(random[8..].try_into()?),
@@ -135,14 +156,17 @@ impl ClassicMedia {
             matches!(*state, Negotiation::New),
             "classic media has already negotiated SDP"
         );
-        let crypto = SrtpDescription::offer(1)?;
-        let sdp = self.description(&crypto, &self.voice, Some((DTMF_8KHZ_PT, u16::MAX)));
+        let crypto = match self.profile {
+            ClassicProfile::SdesSrtp => Some(SrtpDescription::offer(1)?),
+            ClassicProfile::PlainRtp => None,
+        };
+        let sdp = self.description(crypto.as_ref(), &self.voice, Some((DTMF_8KHZ_PT, u16::MAX)));
         *state = Negotiation::Offered(crypto);
         Ok(sdp)
     }
 
     pub(super) async fn answer(&self, sdp: &str) -> Result<(String, Arc<ClassicConnection>)> {
-        let remote = RemoteMedia::parse(sdp, &self.voice, false)?;
+        let remote = self.profile.parse(sdp, &self.voice, false)?;
         {
             let mut state = self
                 .negotiation
@@ -154,9 +178,15 @@ impl ClassicMedia {
             );
             *state = Negotiation::Complete;
         }
-        let (local, protection) = remote.crypto.answer_offer()?;
+        let (local, protection) = match remote.crypto {
+            Some(offer) => {
+                let (local, session) = offer.answer_offer()?;
+                (Some(local), Some(session))
+            }
+            None => (None, None),
+        };
         let sdp = self.description(
-            &local,
+            local.as_ref(),
             std::slice::from_ref(&remote.audio.primary),
             remote.dtmf,
         );
@@ -173,7 +203,7 @@ impl ClassicMedia {
     }
 
     pub(super) async fn apply_answer(&self, sdp: &str) -> Result<Arc<ClassicConnection>> {
-        let remote = RemoteMedia::parse(sdp, &self.voice, true)?;
+        let remote = self.profile.parse(sdp, &self.voice, true)?;
         let offer = {
             let mut state = self
                 .negotiation
@@ -189,7 +219,11 @@ impl ClassicMedia {
             };
             offer
         };
-        let protection = offer.accept_answer(remote.crypto)?;
+        let protection = match (offer, remote.crypto) {
+            (Some(offer), Some(answer)) => Some(offer.accept_answer(answer)?),
+            (None, None) => None,
+            _ => bail!("classic SDP answer changed the media security profile"),
+        };
         self.connect(
             remote.rtp,
             remote.rtcp,
@@ -206,8 +240,12 @@ impl ClassicMedia {
         rtcp: SocketAddr,
         audio: AudioNegotiation,
         dtmf: Option<(u8, u16)>,
-        session: SrtpSession,
+        session: Option<SrtpSession>,
     ) -> Result<Arc<ClassicConnection>> {
+        ensure!(
+            session.is_some() == (self.profile == ClassicProfile::SdesSrtp),
+            "classic media protection does not match the signaling profile"
+        );
         let local = self.sockets.local_rtp.ip();
         ensure!(
             rtp.is_ipv4() == local.is_ipv4() && rtcp.is_ipv4() == local.is_ipv4(),
@@ -217,22 +255,24 @@ impl ClassicMedia {
             .rtp
             .connect(rtp)
             .await
-            .context("could not connect the SRTP socket")?;
+            .context("could not connect the RTP socket")?;
         self.sockets
             .rtcp
             .connect(rtcp)
             .await
-            .context("could not connect the SRTCP socket")?;
+            .context("could not connect the RTCP socket")?;
         Ok(Arc::new(ClassicConnection {
             sockets: Arc::clone(&self.sockets),
             ssrc: self.ssrc,
             cname: format!("{:016x}@sip-tapi.invalid", self.id).into(),
             audio,
             dtmf,
-            crypto: Mutex::new(Protection {
-                session,
-                remote_rtp: RemoteSource::default(),
-                remote_rtcp: RemoteSource::default(),
+            crypto: session.map(|session| {
+                Mutex::new(Protection {
+                    session,
+                    remote_rtp: RemoteSource::default(),
+                    remote_rtcp: RemoteSource::default(),
+                })
             }),
             sent: Mutex::new(None),
         }))
@@ -240,7 +280,7 @@ impl ClassicMedia {
 
     fn description(
         &self,
-        crypto: &SrtpDescription,
+        crypto: Option<&SrtpDescription>,
         voice: &[AudioPayload],
         dtmf: Option<(u8, u16)>,
     ) -> String {
@@ -254,9 +294,10 @@ impl ClassicMedia {
             .collect::<Vec<_>>()
             .join(" ");
         let dtmf_format = dtmf.map_or_else(String::new, |(payload, _)| format!(" {payload}"));
+        let protocol = self.profile.protocol();
         let mut description = format!(
             "v=0\r\no=- {} 0 IN {network} {ip}\r\ns=-\r\nc=IN {network} {ip}\r\nt=0 0\r\n\
-             m=audio {rtp} {MEDIA_PROFILE} {voice_formats}{dtmf_format}\r\n",
+             m=audio {rtp} {protocol} {voice_formats}{dtmf_format}\r\n",
             self.id,
         );
         for payload in voice {
@@ -278,9 +319,11 @@ impl ClassicMedia {
                 "a=rtpmap:{payload} telephone-event/8000\r\na=fmtp:{payload} {events}\r\n"
             ));
         }
-        description.push_str("a=crypto:");
-        description.push_str(&crypto.attribute_value());
-        description.push_str("\r\n");
+        if let Some(crypto) = crypto {
+            description.push_str("a=crypto:");
+            description.push_str(&crypto.attribute_value());
+            description.push_str("\r\n");
+        }
         description
     }
 }
@@ -315,8 +358,8 @@ impl MediaSockets {
     }
 }
 
-impl RemoteMedia {
-    fn parse(sdp: &str, local_voice: &[AudioPayload], answer: bool) -> Result<Self> {
+impl ClassicProfile {
+    fn parse(self, sdp: &str, local_voice: &[AudioPayload], answer: bool) -> Result<RemoteMedia> {
         // An SDP parser error can include the original serialized (secret) field.
         let description = SessionDescription::unmarshal(&mut Cursor::new(sdp))
             .map_err(|_| anyhow::anyhow!("invalid classic SDP"))?;
@@ -325,9 +368,22 @@ impl RemoteMedia {
         };
         let name = &audio.media_name;
         ensure!(
-            name.media == "audio" && name.port.range.is_none() && name.protos == ["RTP", "SAVP"],
-            "classic SDP requires one RTP/SAVP audio stream"
+            name.media == "audio"
+                && name.port.range.is_none()
+                && name.protos.join("/") == self.protocol(),
+            "classic SDP requires one {} audio stream",
+            self.protocol()
         );
+        if self == Self::PlainRtp {
+            ensure!(
+                !description
+                    .attributes
+                    .iter()
+                    .chain(&audio.attributes)
+                    .any(|a| matches!(a.key.as_str(), "crypto" | "fingerprint" | "key-mgmt")),
+                "plain RTP does not accept keying material"
+            );
+        }
         let port = u16::try_from(name.port.value)
             .ok()
             .filter(|port| *port != 0)
@@ -459,10 +515,14 @@ impl RemoteMedia {
                 }),
             "classic SDP answer contains an unoffered payload"
         );
-        Ok(Self {
+        ensure!(
+            self == Self::PlainRtp || crypto.is_some(),
+            "classic SDP has no compatible SDES crypto attribute"
+        );
+        Ok(RemoteMedia {
             rtp,
             rtcp,
-            crypto: crypto.context("classic SDP has no compatible SDES crypto attribute")?,
+            crypto,
             audio: AudioNegotiation {
                 primary,
                 receive: if answer { receive } else { vec![primary] },
@@ -546,12 +606,14 @@ impl ClassicConnection {
             packet.header.ssrc == self.ssrc,
             "invalid SSRC for the classic RTP sender"
         );
-        let wire = self
-            .crypto
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .session
-            .protect_rtp(&packet.marshal()?)?;
+        let mut wire = packet.marshal()?;
+        if let Some(crypto) = &self.crypto {
+            wire = crypto
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .session
+                .protect_rtp(&wire)?;
+        }
         let written = self.sockets.rtp.send(&wire).await?;
         let mut sent = self.sent.lock().unwrap_or_else(|error| error.into_inner());
         let (packets, octets) = sent
@@ -570,7 +632,8 @@ impl ClassicConnection {
         let mut buffer = [0; MAX_PACKET_SIZE + 1];
         loop {
             let length = self.sockets.rtp.recv(&mut buffer).await?;
-            if !(22..=MAX_PACKET_SIZE).contains(&length) || buffer[0] >> 6 != 2 {
+            let min_size = if self.crypto.is_some() { 22 } else { 12 };
+            if !(min_size..=MAX_PACKET_SIZE).contains(&length) || buffer[0] >> 6 != 2 {
                 continue;
             }
             let payload = buffer[1] & 0x7f;
@@ -583,11 +646,14 @@ impl ClassicConnection {
             {
                 continue;
             }
+            let Some(crypto) = &self.crypto else {
+                if let Ok(packet) = RtpPacket::unmarshal(&mut &buffer[..length]) {
+                    return Ok(packet);
+                }
+                continue;
+            };
             let ssrc = u32::from_be_bytes(buffer[8..12].try_into()?);
-            let mut crypto = self
-                .crypto
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut crypto = crypto.lock().unwrap_or_else(|error| error.into_inner());
             if crypto.remote_rtp.allows(ssrc)
                 && let Ok(mut plaintext) = crypto.session.unprotect_rtp(&buffer[..length])
                 && let Ok(packet) = RtpPacket::unmarshal(&mut plaintext)
@@ -653,28 +719,28 @@ impl ClassicConnection {
                 ..Default::default()
             }),
         };
-        let report = packet::marshal(&[report, Box::new(cname)])?;
-        let wire = self
-            .crypto
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .session
-            .protect_rtcp(&report)?;
+        let mut wire = packet::marshal(&[report, Box::new(cname)])?;
+        if let Some(crypto) = &self.crypto {
+            wire = crypto
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .session
+                .protect_rtcp(&wire)?;
+        }
         self.sockets.rtcp.send(&wire).await?;
         Ok(())
     }
 
     fn receive_report(&self, packet: &[u8]) {
+        // We only track the authenticated SRTCP source. Plain reports are drained.
+        let Some(crypto) = &self.crypto else { return };
         if !(22..=MAX_PACKET_SIZE).contains(&packet.len()) || packet[0] >> 6 != 2 {
             return;
         }
         let Ok(ssrc) = packet[4..8].try_into().map(u32::from_be_bytes) else {
             return;
         };
-        let mut crypto = self
-            .crypto
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut crypto = crypto.lock().unwrap_or_else(|error| error.into_inner());
         if crypto.remote_rtcp.allows(ssrc) && crypto.session.unprotect_rtcp(packet).is_ok() {
             crypto.remote_rtcp.authenticated = Some(ssrc);
         }
@@ -684,6 +750,89 @@ impl ClassicConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ClassicProfile::{PlainRtp, SdesSrtp};
+
+    #[test]
+    fn plain_sdp_is_explicit_and_never_accepts_keying_material() -> Result<()> {
+        let voice = [AudioPayload {
+            codec: AudioCodec::Pcma,
+            payload_type: 8,
+        }];
+        let sdp = "v=0\r\no=- 1 0 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+                   m=audio 20000 RTP/AVP 8 101\r\na=rtpmap:101 telephone-event/8000\r\n\
+                   a=fmtp:101 0-11\r\n";
+        let secure = sdp.replace("RTP/AVP", "RTP/SAVP");
+        let crypto = SrtpDescription::offer(1)?;
+        let mixed = format!("{sdp}a=crypto:{}\r\n", *crypto.attribute_value());
+        for answer in [false, true] {
+            let remote = PlainRtp.parse(sdp, &voice, answer)?;
+            assert_eq!(remote.dtmf, Some((101, 0x0fff)));
+            assert!(remote.crypto.is_none());
+            assert!(SdesSrtp.parse(sdp, &voice, answer).is_err());
+            assert!(SdesSrtp.parse(&secure, &voice, answer).is_err());
+            assert!(PlainRtp.parse(&secure, &voice, answer).is_err());
+            assert!(PlainRtp.parse(&mixed, &voice, answer).is_err());
+            assert!(
+                PlainRtp
+                    .parse(
+                        &sdp.replace("m=audio", "a=fingerprint:sha-256 00\r\nm=audio"),
+                        &voice,
+                        answer
+                    )
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plain_media_exchanges_rtp_dtmf_and_compound_rtcp_on_loopback() -> Result<()> {
+        use tokio::time::timeout;
+        use webrtc::rtp::header::Header;
+
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let caller = ClassicMedia::bind(ip, &[AudioCodec::Pcma], PlainRtp).await?;
+        let callee = ClassicMedia::bind(ip, &[AudioCodec::Pcma], PlainRtp).await?;
+        let offer = caller.offer()?;
+        let (answer, bob) = callee.answer(&offer).await?;
+        let alice = caller.apply_answer(&answer).await?;
+        for sdp in [&offer, &answer] {
+            assert!(sdp.contains(" RTP/AVP 8 101\r\n"));
+            assert!(!sdp.contains("a=crypto:"));
+        }
+
+        let limit = Duration::from_secs(2);
+        for (sender, receiver, pt, payload) in [
+            (&alice, &bob, 8, vec![0xd5; 160]),
+            (&bob, &alice, 101, vec![1, 0x80, 0, 160]),
+        ] {
+            let mut rtp = RtpPacket {
+                header: Header {
+                    version: 2,
+                    payload_type: pt,
+                    ssrc: sender.ssrc(),
+                    ..Default::default()
+                },
+                payload: payload.into(),
+            };
+            assert_eq!(sender.send_rtp(&mut rtp).await?, 12 + rtp.payload.len());
+            let received = timeout(limit, receiver.recv_rtp()).await??;
+            assert_eq!(received.header.payload_type, pt);
+            assert_eq!(received.payload, rtp.payload);
+
+            sender.send_report().await?;
+            let mut buffer = [0; MAX_PACKET_SIZE];
+            let length = timeout(limit, receiver.sockets.rtcp.recv(&mut buffer)).await??;
+            let compound = packet::unmarshal(&mut &buffer[..length])?;
+            assert_eq!(compound.len(), 2);
+            let report = compound[0].as_any().downcast_ref::<SenderReport>().unwrap();
+            assert_eq!(report.ssrc, sender.ssrc());
+            assert_eq!(report.packet_count, 1);
+            assert_eq!(report.octet_count, rtp.payload.len() as u32);
+            assert!(compound[1].as_any().is::<SourceDescription>());
+        }
+        Ok(())
+    }
 
     #[test]
     fn classic_sdp_requires_secure_audio_and_does_not_remap_answer_payloads() -> Result<()> {
@@ -698,16 +847,20 @@ mod tests {
              a=fmtp:101 0-11\r\na=crypto:{}\r\n",
             *crypto.attribute_value(),
         );
-        let remote = RemoteMedia::parse(&sdp, &voice, true)?;
+        let remote = SdesSrtp.parse(&sdp, &voice, true)?;
         assert_eq!(remote.dtmf, Some((101, 0x0fff)));
         assert_eq!(remote.rtcp.port(), 20001);
-        assert!(RemoteMedia::parse(&sdp.replace("RTP/SAVP", "RTP/AVP"), &voice, false).is_err());
+        assert!(
+            SdesSrtp
+                .parse(&sdp.replace("RTP/SAVP", "RTP/AVP"), &voice, false)
+                .is_err()
+        );
         let changed_dtmf = sdp
             .replace(" 8 101\r\n", " 8 98\r\n")
             .replace("a=rtpmap:101 ", "a=rtpmap:98 ")
             .replace("a=fmtp:101 ", "a=fmtp:98 ");
-        assert!(RemoteMedia::parse(&changed_dtmf, &voice, false).is_ok());
-        assert!(RemoteMedia::parse(&changed_dtmf, &voice, true).is_err());
+        assert!(SdesSrtp.parse(&changed_dtmf, &voice, false).is_ok());
+        assert!(SdesSrtp.parse(&changed_dtmf, &voice, true).is_err());
         Ok(())
     }
 
@@ -730,22 +883,26 @@ mod tests {
              a=crypto:{}\r\n",
             *crypto.attribute_value(),
         );
-        let incoming = RemoteMedia::parse(&sdp, &voice, false)?.audio;
+        let incoming = SdesSrtp.parse(&sdp, &voice, false)?.audio;
         assert_eq!(incoming.primary.codec, AudioCodec::G722);
         assert_eq!(incoming.primary.payload_type, 9);
         assert_eq!(incoming.receive.len(), 1);
-        let outgoing = RemoteMedia::parse(&sdp, &voice, true)?.audio;
+        let outgoing = SdesSrtp.parse(&sdp, &voice, true)?.audio;
         assert_eq!(outgoing.primary.codec, AudioCodec::Pcma);
         assert_eq!(outgoing.receive[1].codec, AudioCodec::G722);
 
         let remapped = sdp
             .replace(" 8 9\r\n", " 8 96\r\n")
             .replace("rtpmap:9 ", "rtpmap:96 ");
-        let incoming = RemoteMedia::parse(&remapped, &voice, false)?.audio;
+        let incoming = SdesSrtp.parse(&remapped, &voice, false)?.audio;
         assert_eq!(incoming.primary.payload_type, 96);
-        assert!(RemoteMedia::parse(&remapped, &voice, true).is_err());
-        assert!(RemoteMedia::parse(&sdp, &voice[1..], true).is_err());
-        assert!(RemoteMedia::parse(&sdp.replace("G722/8000", "G722/16000"), &voice, true).is_err());
+        assert!(SdesSrtp.parse(&remapped, &voice, true).is_err());
+        assert!(SdesSrtp.parse(&sdp, &voice[1..], true).is_err());
+        assert!(
+            SdesSrtp
+                .parse(&sdp.replace("G722/8000", "G722/16000"), &voice, true)
+                .is_err()
+        );
         Ok(())
     }
 }

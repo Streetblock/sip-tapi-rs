@@ -1855,6 +1855,143 @@ async fn classic_sip_tls_call_carries_g722_and_dtmf_over_srtp() -> Result<()> {
 }
 
 #[cfg(feature = "classic-sip")]
+#[tokio::test]
+async fn tcp_to_udp_call_retries_register_and_carries_plain_pcma() -> Result<()> {
+    use sip_tapi_rs::sip::{
+        PlainTransport::{Tcp, Udp},
+        SipTarget,
+    };
+
+    timeout(TEST_DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let target = |port| SipTarget::Direct {
+            host: "127.0.0.1",
+            port,
+        };
+        let tcp_target = target(listener.local_addr()?.port());
+        let udp_target = target(udp.local_addr()?.port());
+        let clients = async {
+            let account = |user: &str| SipConfig {
+                address: format!("sip:{user}@example.invalid"),
+                registrar: Some("sip:registrar.example.invalid".into()),
+                auth_user: Some(format!("{user}-auth")),
+                wss_url: String::new(),
+                origin: None,
+                ca_pem: None,
+                system_tls: false,
+            };
+            let (a, b) = (account("alice"), account("bob"));
+            let (alice, mut bob) = tokio::try_join!(
+                SipClient::connect_plain(&a, tcp_target, Tcp, PASSWORD.into(), false),
+                SipClient::connect_plain(&b, udp_target, Udp, PASSWORD.into(), true),
+            )?;
+            let caller = alice.create_media(&[], &[AudioCodec::Pcma]).await?;
+            let callee = bob.create_media(&[], &[AudioCodec::Pcma]).await?;
+            let answer = async {
+                let offer = bob.next_offer().await?;
+                assert_eq!(offer.caller(), "alice");
+                offer.answer(callee).await
+            };
+            let (mut outgoing, mut incoming) =
+                tokio::try_join!(alice.dial(&b.address, caller), answer)?;
+            assert_eq!(incoming.media.audio_codec()?, AudioCodec::Pcma);
+            let mut audio = incoming.media.subscribe_pcm();
+            let player = outgoing.media.player();
+            tokio::try_join!(
+                player.play(&[3000; 640]),
+                check_pcm_signal(&mut audio, 3000)
+            )?;
+            incoming.hangup().await?;
+            outgoing.ended().await;
+            tokio::try_join!(alice.unregister(), bob.unregister())?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(clients, plain_proxy(listener, udp))?;
+        Ok(())
+    })
+    .await
+    .context("TCP/UDP call loopback timed out")?
+}
+
+#[cfg(feature = "classic-sip")]
+async fn plain_proxy(listener: TcpListener, udp: tokio::net::UdpSocket) -> Result<()> {
+    use rsipstack::sip::{Param, Transport};
+
+    let (stream, tcp_peer) = listener.accept().await?;
+    let mut tcp = FramedRead::new(stream, SipCodec::new());
+    let mut buf = vec![0; 65_535];
+    // Drop the first UDP REGISTER and require an identical retransmission.
+    let (len, udp_peer) = udp.recv_from(&mut buf).await?;
+    udp.connect(udp_peer).await?;
+    assert_eq!(Request::try_from(&buf[..len])?.method, Method::Register);
+    let mut lost = Some(buf[..len].to_vec());
+    let mut bindings = [None, None];
+    let mut accepted = [0, 0];
+    while accepted != [2, 2] {
+        let (source, message) = tokio::select! {
+            frame = tcp.next(), if accepted[0] < 2 => {
+                let SipCodecType::Message(message) = frame.context("TCP closed early")?? else {
+                    continue;
+                };
+                (0, message)
+            }
+            len = udp.recv(&mut buf), if accepted[1] < 2 => {
+                let packet = &buf[..len?];
+                if let Some(first) = lost.take() {
+                    assert_eq!(packet, first);
+                }
+                (1, SipMessage::try_from(packet)?)
+            }
+        };
+        let (destination, wire) = match message {
+            SipMessage::Request(request) if request.method == Method::Register => {
+                let (peer, transport) =
+                    [(tcp_peer, Transport::Tcp), (udp_peer, Transport::Udp)][source];
+                let contacts = request.typed_contact_headers()?;
+                assert_eq!(contacts.len(), 1);
+                let uri = &contacts[0].uri;
+                assert_eq!(uri.host_with_port.to_string(), peer.to_string());
+                assert!(uri.params.contains(&Param::Transport(transport)));
+                let binding = (request.call_id_header()?.clone(), uri.clone());
+                assert_eq!(
+                    bindings[source].get_or_insert_with(|| binding.clone()),
+                    &binding
+                );
+                request.via_header()?;
+                let response = registration_response(&request, &transport.to_string())?;
+                if response.status_code == StatusCode::OK {
+                    let expires = request.expires_header().context("missing Expires")?;
+                    assert_eq!(expires.value(), ["600", "0"][accepted[source]]);
+                    accepted[source] += 1;
+                }
+                (source, response.to_bytes())
+            }
+            message => {
+                let body = match &message {
+                    SipMessage::Request(request) => request.body(),
+                    SipMessage::Response(response) => response.body(),
+                };
+                if !body.is_empty() {
+                    let sdp = std::str::from_utf8(body)?;
+                    assert!(sdp.contains(" RTP/AVP 8"));
+                    assert!(!sdp.contains("a=crypto:"));
+                }
+                (1 - source, message.to_bytes())
+            }
+        };
+        if destination == 0 {
+            tcp.get_mut().write_all(&wire).await?;
+        } else {
+            udp.send(&wire).await?;
+        }
+    }
+    // Wait for the client to read the final response and close its TCP flow.
+    assert!(tcp.next().await.is_none());
+    Ok(())
+}
+
+#[cfg(feature = "classic-sip")]
 async fn classic_proxy(listener: TcpListener, acceptor: TlsAcceptor) -> Result<[u32; 2]> {
     let (a, _) = listener.accept().await?;
     let (b, _) = listener.accept().await?;

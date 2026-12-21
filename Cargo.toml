@@ -12,8 +12,8 @@ required-features = ["headset"]
 
 [features]
 headset = ["dep:cpal"]
-# rsipstack can log complete SIP messages at DEBUG and TRACE, including SDES keys.
-classic-sip = ["tracing/max_level_info", "tracing/release_max_level_info"]
+# rsipstack can log complete SIP messages at INFO and below (including malformed UDP packets).
+classic-sip = ["tracing/max_level_warn", "tracing/release_max_level_warn"]
 
 [dependencies]
 anyhow = "1"

@@ -2,12 +2,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
-use hickory_resolver::TokioResolver;
-use hickory_resolver::proto::rr::{RData, rdata::SRV};
-use rand::seq::SliceRandom;
 use rsipstack::sip::Transport;
 use rsipstack::transport::connection::{KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE};
 use rsipstack::transport::stream::{SipCodec, SipCodecType};
@@ -20,97 +17,49 @@ use tokio_tungstenite::{Connector, MaybeTlsStream};
 use tokio_util::codec::{Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
 
-use super::{SIP_TIMEOUT, SipConfig, SipUnavailable, retryable_io, tls_connector};
+use super::{SIP_TIMEOUT, SipConfig, SipTarget, SipUnavailable, retryable_io, tls_connector};
 
-/// A fixed outbound proxy or a SIP domain advertising TLS servers via DNS.
-#[derive(Clone, Copy, Debug)]
-pub enum TlsTarget<'a> {
-    Direct { host: &'a str, port: u16 },
-    Srv { domain: &'a str },
-}
-
-impl TlsTarget<'_> {
+impl SipTarget<'_> {
     /// Validate DNS, TCP and the certificate without sending any SIP data.
     pub async fn check(self, config: &SipConfig) -> Result<()> {
-        let mut socket = self.connect(config).await?;
+        let mut socket = self.connect_tls(config).await?;
         let _ = timeout(Duration::from_secs(1), socket.0.shutdown()).await;
         Ok(())
     }
 
-    pub(super) async fn connect(self, config: &SipConfig) -> Result<TlsSocket> {
+    pub(super) async fn connect_tls(self, config: &SipConfig) -> Result<StreamSocket> {
         let connector = tls_connector(config)?;
-        match self {
-            Self::Direct { host, port } => TlsSocket::connect(&connector, host, port, host).await,
-            Self::Srv { domain } => {
-                let domain = domain.strip_suffix('.').unwrap_or(domain);
-                let servers = timeout(SIP_TIMEOUT, discover(domain))
-                    .await
-                    .context("SIP server lookup timed out")
-                    .context(SipUnavailable)?
-                    .context("SIP TLS SRV lookup failed")
-                    .context(SipUnavailable)?;
-                let mut last_error = None;
-                for server in servers {
-                    // The SRV target is only a network destination. RFC 5922 requires
-                    // the original SIP domain for SNI and certificate verification.
-                    let host = server.target.to_ascii();
-                    match TlsSocket::connect(&connector, &host, server.port, domain).await {
-                        Ok(socket) => return Ok(socket),
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                Err(last_error.context("no usable SIP TLS server")?)
-                    .context("could not connect to any SIP TLS server")
+        // RFC 5922: the original domain identifies the peer, even with SRV.
+        let name = match self {
+            Self::Direct { host, .. } => host,
+            Self::Srv { domain } => domain.strip_suffix('.').unwrap_or(domain),
+        };
+        let mut last_error = None;
+        for (host, port) in self.servers("_sips._tcp").await? {
+            match StreamSocket::connect(&connector, &host, port, name).await {
+                Ok(socket) => return Ok(socket),
+                Err(error) => last_error = Some(error),
             }
         }
+        Err(last_error.context("no usable SIP TLS server")?)
+            .context("could not connect to any SIP TLS server")
     }
 }
 
-async fn discover(domain: &str) -> Result<Vec<SRV>> {
-    rustls::pki_types::DnsName::try_from(domain).context("invalid SIP service domain")?;
-    let resolver = TokioResolver::builder_tokio()?.build()?;
-    let lookup = resolver.srv_lookup(format!("_sips._tcp.{domain}.")).await?;
-    let servers = lookup
-        .answers()
-        .iter()
-        .filter_map(|record| match &record.data {
-            RData::SRV(srv) => Some(srv.clone()),
-            _ => None,
-        })
-        .collect();
-    order_servers(servers)
-}
+pub(super) struct StreamSocket(MaybeTlsStream<TcpStream>);
 
-fn order_servers(mut servers: Vec<SRV>) -> Result<Vec<SRV>> {
-    ensure!(!servers.is_empty(), "no SIP TLS SRV records");
-    ensure!(
-        servers.iter().all(|s| !s.target.is_root() && s.port != 0),
-        "DNS reports SIP TLS service unavailable"
-    );
-    // RFC 2782: shuffle ties, put zero weights first, then draw without replacement.
-    servers.shuffle(&mut rand::rng());
-    servers.sort_by_key(|s| (s.priority, s.weight != 0));
-    let mut ordered = Vec::with_capacity(servers.len());
-    while let Some(first) = servers.first() {
-        let end = servers.partition_point(|s| s.priority == first.priority);
-        let sum: u64 = servers[..end].iter().map(|s| u64::from(s.weight)).sum();
-        let draw = rand::random_range(0..=sum);
-        let mut running = 0;
-        let index = servers[..end]
-            .iter()
-            .position(|s| {
-                running += u64::from(s.weight);
-                running >= draw
-            })
-            .expect("draw is bounded by the total weight");
-        ordered.push(servers.remove(index));
+impl StreamSocket {
+    pub(super) async fn plain(host: &str, port: u16) -> Result<Self> {
+        let tcp = timeout(SIP_TIMEOUT, TcpStream::connect((host, port)))
+            .await
+            .context("SIP/TCP connection timed out")
+            .context(SipUnavailable)?
+            .map_err(|error| connection_error(error, "SIP/TCP connection failed"))?;
+        tcp.set_nodelay(true)
+            .context("cannot configure SIP/TCP socket")?;
+        Ok(Self(MaybeTlsStream::Plain(tcp)))
     }
-    Ok(ordered)
-}
 
-pub(super) struct TlsSocket(MaybeTlsStream<TcpStream>);
-
-impl TlsSocket {
     async fn connect(
         connector: &Connector,
         host: &str,
@@ -159,17 +108,21 @@ impl TlsSocket {
         incoming: mpsc::UnboundedSender<TransportEvent>,
         mut outgoing: mpsc::Receiver<TransportEvent>,
     ) -> Result<()> {
+        let transport = match &self.0 {
+            MaybeTlsStream::Plain(_) => Transport::Tcp,
+            _ => Transport::Tls,
+        };
         let peer = self
             .0
             .get_ref()
             .peer_addr()
-            .context("SIP/TLS socket unavailable")?;
+            .context("SIP stream socket unavailable")?;
         let source = SipAddr {
-            r#type: Some(Transport::Tls),
+            r#type: Some(transport),
             addr: peer.into(),
         };
         let (reader, mut writer) = tokio::io::split(self.0);
-        let mut reader = FramedRead::new(reader, TlsStreamCodec::default());
+        let mut reader = FramedRead::new(reader, StreamCodec::default());
         let period = Duration::from_secs(25);
         let mut keepalive = interval_at(Instant::now() + period, period);
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -182,17 +135,17 @@ impl TlsSocket {
                     Some(_) => continue,
                     None => break Err(anyhow::anyhow!("outgoing SIP transaction stream closed")),
                 },
-                packet = reader.next() => match packet.transpose().map_err(|_| anyhow::anyhow!("SIP/TLS read or framing failed"))? {
+                packet = reader.next() => match packet.transpose().map_err(|_| anyhow::anyhow!("SIP stream read or framing failed"))? {
                     Some(SipCodecType::Message(sip)) => {
-                        let sip = SipConnection::update_msg_received(sip, peer, Transport::Tls)
-                            .map_err(|_| anyhow::anyhow!("invalid incoming SIP/TLS message"))?;
+                        let sip = SipConnection::update_msg_received(sip, peer, transport)
+                            .map_err(|_| anyhow::anyhow!("invalid incoming SIP stream message"))?;
                         incoming.send(TransportEvent::Incoming(sip, connection.clone(), source.clone()))
                             .map_err(|_| anyhow::anyhow!("SIP transaction receiver closed"))?;
                         continue;
                     }
                     Some(SipCodecType::KeepaliveRequest) => Bytes::from_static(KEEPALIVE_RESPONSE),
                     Some(SipCodecType::KeepaliveResponse) => continue,
-                    None => break Err(anyhow::anyhow!("SIP/TLS peer ended the stream")),
+                    None => break Err(anyhow::anyhow!("SIP stream peer ended the stream")),
                 },
             };
             tokio::select! {
@@ -200,7 +153,7 @@ impl TlsSocket {
                 result = timeout(SIP_TIMEOUT, async {
                     writer.write_all(&bytes).await?;
                     writer.flush().await
-                }) => result.context("SIP/TLS write timed out")?.context("SIP/TLS write failed")?,
+                }) => result.context("SIP stream write timed out")?.context("SIP stream write failed")?,
             };
         };
         let _ = timeout(Duration::from_secs(1), writer.shutdown()).await;
@@ -219,9 +172,9 @@ fn connection_error(error: io::Error, detail: &'static str) -> anyhow::Error {
 }
 
 #[derive(Default)]
-struct TlsStreamCodec(SipCodec);
+struct StreamCodec(SipCodec);
 
-impl Decoder for TlsStreamCodec {
+impl Decoder for StreamCodec {
     type Item = SipCodecType;
     type Error = rsipstack::Error;
 
@@ -243,25 +196,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn srv_uses_priority_before_weight_and_preserves_every_port() -> Result<()> {
-        let host = "proxy.example.invalid.".parse::<hickory_resolver::proto::rr::Name>()?;
-        let servers = order_servers(vec![
-            SRV::new(30, 50, 5063, host.clone()),
-            SRV::new(10, 0, 5061, host.clone()),
-            SRV::new(10, 1, 5062, host),
-        ])?;
-        assert_eq!(servers[2].port, 5063);
-        let mut first: Vec<_> = servers[..2].iter().map(|s| s.port).collect();
-        first.sort_unstable();
-        assert_eq!(first, [5061, 5062]);
-        assert!(order_servers(vec![]).is_err());
-        assert!(order_servers(vec![SRV::new(0, 0, 5061, ".".parse()?)]).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn frames_keepalives_and_pipelined_sip_with_a_split_binary_body() -> Result<()> {
-        let mut codec = TlsStreamCodec::default();
+        let mut codec = StreamCodec::default();
         let mut stream = BytesMut::from(&b"\r\n"[..]);
         assert!(codec.decode(&mut stream)?.is_none());
         stream.extend_from_slice(b"\r\nSIP/2.0 200 OK\r\nl: 3\r\n\r\n\0");
