@@ -23,6 +23,7 @@ The client handles one active call. You can dial, answer and hang up from the co
 | --- | --- | --- |
 | SIP/WSS | [config.example.json](config.example.json) | A provider or PBX that supports WebRTC with ICE and DTLS-SRTP |
 | SIP/TLS | [config.g722-tls.example.json](config.g722-tls.example.json) | A reachable TLS proxy and SDES-SRTP, with G.722 for the example below |
+| SIP/TLS with DNS discovery | [config.telekom.example.json](config.telekom.example.json) | A provider that publishes TLS SRV records. This example uses a German Telekom fixed line with line authentication. |
 
 For WSS, copy `config.example.json` to `config.local.json`. Set `sip.wss_url` to your provider's WebSocket endpoint and `sip.address` to your own SIP account URI. Set `sip.auth_user` when the authentication name differs from the SIP user. Set `sip.registrar` to a host URI such as `sip:registrar.example.net` when the registrar differs from the account domain.
 
@@ -82,6 +83,35 @@ Replace `pbx.example.net` after `--sip-tls` with your TLS proxy hostname. The de
 The TLS profile offers G.722 and PCMA as configured. PCMA is available with the default codec settings. To offer G.722 first with PCMA as a fallback, use `"audio_codecs": ["G722", "PCMA"]` in place of `audio_codec`. The profile advertises the local address of the TLS connection in SDP and sends SRTP to the negotiated UDP endpoints. Ensure the PBX and client have a reachable media path.
 
 The `classic-sip` feature limits tracing to INFO and above. The SIP library's DEBUG and TRACE levels can include complete SIP messages with SDES keys. [Sipgate device configuration](https://help.sipgate.de/cloud-telefonanlage/erste-schritte/konfigurationsanleitungen/konfiguration-von-endgeraeten)
+
+### Check a SIP account and receive calls
+
+The CLI supports three separate checks. Pick one mode per run.
+
+| Mode | What happens |
+| --- | --- |
+| `--check-tls` | Connects to the TLS server and verifies its certificate. No SIP request is sent. |
+| `--register-only` | Registers over TLS or WSS and immediately unregisters this client's contact. Both requests must return 200 OK. This does not test audio. |
+| `--receive-only` | Checks the default audio output and waits for you to answer incoming calls. Microphone capture, dialing and CTI are disabled. Works over TLS or WSS. |
+
+With `--sip-tls DOMAIN --dns-srv`, the client looks up `_sips._tcp.DOMAIN`, tries targets by priority and weight, and verifies the certificate against the original domain. Omit `--sip-tls-port` in this mode. If the provider authenticates your internet line, `--line-auth` explicitly uses an empty password and ignores saved credentials. These options work independently.
+
+For example, on a regular German [Telekom IP fixed line](https://www.telekom.de/hilfe/internet-telefonie/telefonie/voice-over-ip-sip-client), connect via that line's LAN or Wi-Fi. Build once, then choose a command. The sample script takes `tls`, `test` or `empfang` (receive calls).
+
+```bash
+cargo build --locked --release --features headset,classic-sip --bin sip-tapi
+bash examples/telekom.sh tls
+bash examples/telekom.sh test
+bash examples/telekom.sh empfang
+```
+
+You can also start the receiver directly from the project directory.
+
+```bash
+target/release/sip-tapi --config config.telekom.example.json --sip-tls tel.t-online.de --dns-srv --line-auth --receive-only
+```
+
+With `{e164}` in `sip.address`, the CLI prompts for your international number before registration and leaves the file unchanged. After `SIP registered`, call the number from a second phone. Type `answer` and press Enter. To send a single key when prompted, use `dtmf 1`. Type `hangup` to end the call and `quit` to unregister. The client does not record audio.
 
 ## Windows and TAPI
 

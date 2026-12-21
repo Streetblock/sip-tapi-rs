@@ -39,6 +39,7 @@ use crate::config::{AudioCodec, IceServerConfig, SipConfig};
 use crate::media::Media;
 
 mod tls;
+pub use tls::TlsTarget;
 
 const REGISTER_EXPIRY: u32 = 600;
 const SIP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -60,7 +61,25 @@ impl std::error::Error for SipUnavailable {}
 
 enum SignalingTarget<'a> {
     Wss,
-    Tls { host: &'a str, port: u16 },
+    Tls(TlsTarget<'a>),
+}
+
+/// Line authentication is explicit: a missing password must never select it.
+pub enum TlsAuth {
+    Password(String),
+    Line,
+}
+
+impl TlsAuth {
+    fn password(self) -> Result<String> {
+        match self {
+            Self::Line => Ok(String::new()),
+            Self::Password(value) => {
+                ensure!(!value.is_empty(), "SIP_PASSWORD is empty");
+                Ok(value)
+            }
+        }
+    }
 }
 
 enum SignalingSocket {
@@ -92,12 +111,25 @@ impl TlsRegistration {
         port: u16,
         password: String,
     ) -> Result<Self> {
-        ensure!(!password.is_empty(), "SIP_PASSWORD is empty");
+        Self::connect_with(
+            config,
+            TlsTarget::Direct { host, port },
+            TlsAuth::Password(password),
+        )
+        .await
+    }
+
+    /// Register without opening an audio device or accepting calls.
+    pub async fn connect_with(
+        config: &SipConfig,
+        target: TlsTarget<'_>,
+        auth: TlsAuth,
+    ) -> Result<Self> {
         let client = SipClient::open(
             config,
-            Some(password),
+            Some(auth.password()?),
             false,
-            SignalingTarget::Tls { host, port },
+            SignalingTarget::Tls(target),
         )
         .await?;
         Ok(Self(client))
@@ -105,6 +137,12 @@ impl TlsRegistration {
 
     pub async fn close(self) -> Result<()> {
         self.0.close().await
+    }
+
+    /// Require confirmation for both REGISTER and removal of this exact binding.
+    pub async fn probe(config: &SipConfig, target: TlsTarget<'_>, auth: TlsAuth) -> Result<()> {
+        let registration = Self::connect_with(config, target, auth).await?;
+        registration.0.unregister().await
     }
 }
 
@@ -170,16 +208,30 @@ impl SipClient {
         password: String,
         receive_calls: bool,
     ) -> Result<Self> {
+        Self::connect_tls_with(
+            config,
+            TlsTarget::Direct { host, port },
+            TlsAuth::Password(password),
+            receive_calls,
+        )
+        .await
+    }
+
+    pub async fn connect_tls_with(
+        config: &SipConfig,
+        target: TlsTarget<'_>,
+        auth: TlsAuth,
+        receive_calls: bool,
+    ) -> Result<Self> {
         ensure!(
             cfg!(feature = "classic-sip"),
             "enable the classic-sip Cargo feature"
         );
-        ensure!(!password.is_empty(), "SIP_PASSWORD is empty");
         Self::open(
             config,
-            Some(password),
+            Some(auth.password()?),
             receive_calls,
-            SignalingTarget::Tls { host, port },
+            SignalingTarget::Tls(target),
         )
         .await
     }
@@ -205,6 +257,10 @@ impl SipClient {
         target: SignalingTarget<'_>,
     ) -> Result<Self> {
         let address = if password.is_some() {
+            ensure!(
+                !config.address.contains("{e164}"),
+                "replace the phone number placeholder in sip.address"
+            );
             parse_uri(&config.address, "sip.address")?
         } else {
             Uri::try_from(format!("sip:anonymous.{}@anonymous.invalid", make_tag()))?
@@ -251,8 +307,8 @@ impl SipClient {
                 contact.params.push(Param::Transport(Transport::Ws));
                 (SignalingSocket::Wss(Box::new(socket)), flow, contact, None)
             }
-            SignalingTarget::Tls { host, port } => {
-                let socket = tls::TlsSocket::connect(tls_connector(config)?, host, port).await?;
+            SignalingTarget::Tls(target) => {
+                let socket = target.connect(config).await?;
                 let local_addr = socket.local_addr()?;
                 let flow = SipAddr {
                     r#type: Some(Transport::Tls),
@@ -631,15 +687,24 @@ impl SipClient {
     }
 
     pub async fn close(self) -> Result<()> {
-        let Some(account) = &self.account else {
-            return Ok(());
-        };
-        account.refresh_stop.cancel();
-        if self.stop.is_cancelled() {
+        if self.account.is_none() || self.stop.is_cancelled() {
             return Ok(());
         }
+        self.unregister().await
+    }
+
+    /// Unlike best-effort shutdown, report a lost connection as an unconfirmed removal.
+    pub async fn unregister(self) -> Result<()> {
+        let account = self.account.as_ref().context("no registered SIP account")?;
+        account.refresh_stop.cancel();
         let mut registration = account.registration.lock().await;
-        register(&mut registration, &account.registrar, 0).await
+        ensure!(
+            !self.stop.is_cancelled(),
+            "SIP connection lost before deregistration"
+        );
+        register(&mut registration, &account.registrar, 0)
+            .await
+            .context("SIP registration succeeded but deregistration was not confirmed")
     }
 }
 
@@ -948,6 +1013,15 @@ async fn register(registration: &mut Registration, registrar: &Uri, expires: u32
     .context(SipUnavailable)?
     .map_err(registration_error)?;
     if response.status_code == StatusCode::OK {
+        if expires == 0 && let Some(ours) = &registration.contact {
+            // Other devices may legitimately remain registered on the same number.
+            let contacts = response.typed_contact_headers()
+                .map_err(|_| anyhow::anyhow!("invalid Contact in SIP deregistration response"))?;
+            ensure!(
+                !contacts.iter().any(|c| c.uri == ours.uri && c.expires().is_some_and(|s| s > 0)),
+                "registrar still lists this contact with a positive lifetime"
+            );
+        }
         return Ok(());
     }
     let status = u16::from(response.status_code);

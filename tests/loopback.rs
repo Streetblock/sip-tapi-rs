@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use rsipstack::dialog::authenticate::verify_digest;
+use rsipstack::sip::prelude::HeadersExt;
 use rsipstack::sip::{Header, Headers, Method, Request, Response, SipMessage, StatusCode, typed};
 #[cfg(feature = "classic-sip")]
 use rsipstack::transport::connection::KEEPALIVE_RESPONSE;
@@ -12,7 +13,7 @@ use rustls::pki_types::PrivatePkcs8KeyDer;
 use sip_tapi_rs::call_service::{CallService, Command, Event, LocalCommand, Notification, State};
 use sip_tapi_rs::config::{AudioCodec, Config, SipConfig};
 use sip_tapi_rs::media::{Media, MediaPlayer, PeerConnectionState, RtpObserver, RtpPacket};
-use sip_tapi_rs::sip::{Call, SipClient, TlsRegistration};
+use sip_tapi_rs::sip::{Call, SipClient, TlsAuth, TlsRegistration, TlsTarget};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -1634,6 +1635,112 @@ async fn classic_tls_authenticates_and_unregisters_on_one_verified_connection() 
 }
 
 #[tokio::test]
+async fn tls_check_closes_without_sending_sip_or_needing_an_identity() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, mut config, _cert_files) = local_registrar().await?;
+        let target = TlsTarget::Direct {
+            host: "127.0.0.1",
+            port: listener.local_addr()?.port(),
+        };
+        config.address.clear();
+        let verify = async {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = acceptor.accept(stream).await?;
+            assert_eq!(socket.read(&mut [0u8; 1]).await?, 0);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(target.check(&config), verify)?;
+        Ok(())
+    })
+    .await
+    .context("TLS-only check timed out")?
+}
+
+#[tokio::test]
+async fn tls_probe_authenticates_with_empty_password_and_removes_only_its_contact() -> Result<()> {
+    check_line_probe(false).await
+}
+
+#[tokio::test]
+async fn tls_probe_rejects_a_still_active_contact_after_deregistration() -> Result<()> {
+    check_line_probe(true).await
+}
+
+async fn check_line_probe(still_registered: bool) -> Result<()> {
+    timeout(TEST_DEADLINE, async {
+        let (listener, acceptor, mut config, _cert_files) = local_registrar().await?;
+        config.address = "sip:+4930123@example.invalid".into();
+        config.auth_user = Some("line@example.invalid".into());
+        let port = listener.local_addr()?.port();
+        let target = TlsTarget::Direct {
+            host: "127.0.0.1",
+            port,
+        };
+        assert!(
+            TlsRegistration::probe(&config, target, TlsAuth::Password(String::new()))
+                .await
+                .is_err()
+        );
+        let probe = async {
+            let result = TlsRegistration::probe(&config, target, TlsAuth::Line).await;
+            if still_registered {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("positive lifetime"));
+                Ok(())
+            } else {
+                result
+            }
+        };
+        let serve = async {
+            let (stream, peer) = listener.accept().await?;
+            let mut reader = FramedRead::new(acceptor.accept(stream).await?, SipCodec::new());
+            let mut binding = None;
+            let mut registered = false;
+            loop {
+                let frame = reader.next().await.context("missing REGISTER")??;
+                let SipCodecType::Message(SipMessage::Request(request)) = frame else {
+                    anyhow::bail!("expected a SIP request");
+                };
+                assert_eq!(request.method, Method::Register);
+                let contacts = request.typed_contact_headers()?;
+                assert_eq!(contacts.len(), 1);
+                assert_eq!(contacts[0].uri.host_with_port.to_string(), peer.to_string());
+                let current = (request.call_id_header()?.clone(), contacts);
+                assert_eq!(binding.get_or_insert_with(|| current.clone()), &current);
+                let expires = request.expires_header().context("missing Expires")?;
+                assert_eq!(expires.value().parse::<u32>()? == 0, registered);
+
+                let mut response = registration_response_with_password(&request, "TLS", "")?;
+                if registered && response.status_code == StatusCode::OK {
+                    let uri = if still_registered {
+                        current.1[0].uri.to_string()
+                    } else {
+                        "sip:other@192.0.2.1:5061;transport=tls".to_owned()
+                    };
+                    response
+                        .headers
+                        .push(Header::Contact(format!("<{uri}>;expires=600").into()));
+                }
+                reader.get_mut().write_all(&response.to_bytes()).await?;
+                reader.get_mut().flush().await?;
+                if response.status_code == StatusCode::OK {
+                    if registered {
+                        // Keep TLS open until the client has received the final response.
+                        return Ok::<_, anyhow::Error>(reader);
+                    }
+                    registered = true;
+                }
+            }
+        };
+        tokio::try_join!(probe, serve)?;
+        Ok(())
+    })
+    .await
+    .context("TLS registration probe timed out")?
+}
+
+#[tokio::test]
 #[cfg(feature = "classic-sip")]
 async fn classic_sip_tls_call_carries_pcma_and_dtmf_over_srtp() -> Result<()> {
     timeout(TEST_DEADLINE, async {
@@ -1913,6 +2020,14 @@ async fn proxy_endpoint(
 }
 
 fn registration_response(request: &Request, transport: &str) -> Result<Response> {
+    registration_response_with_password(request, transport, PASSWORD)
+}
+
+fn registration_response_with_password(
+    request: &Request,
+    transport: &str,
+    password: &str,
+) -> Result<Response> {
     ensure!(
         request.uri.to_string() == "sip:registrar.example.invalid",
         "unexpected registrar URI"
@@ -1924,6 +2039,8 @@ fn registration_response(request: &Request, transport: &str) -> Result<Response>
         .context("REGISTER has no To header")?;
     let expected_user = if aor.value().contains("sip:alice@example.invalid") {
         "alice-auth"
+    } else if aor.value().contains("sip:+4930123@example.invalid") {
+        "line@example.invalid"
     } else {
         ensure!(
             aor.value().contains("sip:bob@example.invalid"),
@@ -1947,7 +2064,7 @@ fn registration_response(request: &Request, transport: &str) -> Result<Response>
                     "wrong Digest challenge fields"
                 );
                 ensure!(
-                    verify_digest(&digest, PASSWORD, &Method::Register, auth.value()),
+                    verify_digest(&digest, password, &Method::Register, auth.value()),
                     "bad Digest response"
                 );
                 status = StatusCode::OK;

@@ -2,9 +2,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
+use hickory_resolver::TokioResolver;
+use hickory_resolver::proto::rr::{RData, rdata::SRV};
+use rand::seq::SliceRandom;
 use rsipstack::sip::Transport;
 use rsipstack::transport::connection::{KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE};
 use rsipstack::transport::stream::{SipCodec, SipCodecType};
@@ -17,13 +20,104 @@ use tokio_tungstenite::{Connector, MaybeTlsStream};
 use tokio_util::codec::{Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
 
-use super::{SIP_TIMEOUT, SipUnavailable, retryable_io};
+use super::{SIP_TIMEOUT, SipConfig, SipUnavailable, retryable_io, tls_connector};
+
+/// A fixed outbound proxy or a SIP domain advertising TLS servers via DNS.
+#[derive(Clone, Copy, Debug)]
+pub enum TlsTarget<'a> {
+    Direct { host: &'a str, port: u16 },
+    Srv { domain: &'a str },
+}
+
+impl TlsTarget<'_> {
+    /// Validate DNS, TCP and the certificate without sending any SIP data.
+    pub async fn check(self, config: &SipConfig) -> Result<()> {
+        let mut socket = self.connect(config).await?;
+        let _ = timeout(Duration::from_secs(1), socket.0.shutdown()).await;
+        Ok(())
+    }
+
+    pub(super) async fn connect(self, config: &SipConfig) -> Result<TlsSocket> {
+        let connector = tls_connector(config)?;
+        match self {
+            Self::Direct { host, port } => TlsSocket::connect(&connector, host, port, host).await,
+            Self::Srv { domain } => {
+                let domain = domain.strip_suffix('.').unwrap_or(domain);
+                let servers = timeout(SIP_TIMEOUT, discover(domain))
+                    .await
+                    .context("SIP server lookup timed out")
+                    .context(SipUnavailable)?
+                    .context("SIP TLS SRV lookup failed")
+                    .context(SipUnavailable)?;
+                let mut last_error = None;
+                for server in servers {
+                    // The SRV target is only a network destination. RFC 5922 requires
+                    // the original SIP domain for SNI and certificate verification.
+                    let host = server.target.to_ascii();
+                    match TlsSocket::connect(&connector, &host, server.port, domain).await {
+                        Ok(socket) => return Ok(socket),
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                Err(last_error.context("no usable SIP TLS server")?)
+                    .context("could not connect to any SIP TLS server")
+            }
+        }
+    }
+}
+
+async fn discover(domain: &str) -> Result<Vec<SRV>> {
+    rustls::pki_types::DnsName::try_from(domain).context("invalid SIP service domain")?;
+    let resolver = TokioResolver::builder_tokio()?.build()?;
+    let lookup = resolver.srv_lookup(format!("_sips._tcp.{domain}.")).await?;
+    let servers = lookup
+        .answers()
+        .iter()
+        .filter_map(|record| match &record.data {
+            RData::SRV(srv) => Some(srv.clone()),
+            _ => None,
+        })
+        .collect();
+    order_servers(servers)
+}
+
+fn order_servers(mut servers: Vec<SRV>) -> Result<Vec<SRV>> {
+    ensure!(!servers.is_empty(), "no SIP TLS SRV records");
+    ensure!(
+        servers.iter().all(|s| !s.target.is_root() && s.port != 0),
+        "DNS reports SIP TLS service unavailable"
+    );
+    // RFC 2782: shuffle ties, put zero weights first, then draw without replacement.
+    servers.shuffle(&mut rand::rng());
+    servers.sort_by_key(|s| (s.priority, s.weight != 0));
+    let mut ordered = Vec::with_capacity(servers.len());
+    while let Some(first) = servers.first() {
+        let end = servers.partition_point(|s| s.priority == first.priority);
+        let sum: u64 = servers[..end].iter().map(|s| u64::from(s.weight)).sum();
+        let draw = rand::random_range(0..=sum);
+        let mut running = 0;
+        let index = servers[..end]
+            .iter()
+            .position(|s| {
+                running += u64::from(s.weight);
+                running >= draw
+            })
+            .expect("draw is bounded by the total weight");
+        ordered.push(servers.remove(index));
+    }
+    Ok(ordered)
+}
 
 pub(super) struct TlsSocket(MaybeTlsStream<TcpStream>);
 
 impl TlsSocket {
-    pub(super) async fn connect(connector: Connector, host: &str, port: u16) -> Result<Self> {
-        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+    async fn connect(
+        connector: &Connector,
+        host: &str,
+        port: u16,
+        server_name: &str,
+    ) -> Result<Self> {
+        let name = rustls::pki_types::ServerName::try_from(server_name.to_owned())
             .context("invalid SIP TLS server name")?;
         let socket = timeout(SIP_TIMEOUT, async {
             let tcp = TcpStream::connect((host, port))
@@ -33,14 +127,14 @@ impl TlsSocket {
                 .context("cannot configure SIP/TLS socket")?;
             let socket = match connector {
                 Connector::Rustls(connector) => MaybeTlsStream::Rustls(
-                    tokio_rustls::TlsConnector::from(connector)
+                    tokio_rustls::TlsConnector::from(connector.clone())
                         .connect(name, tcp)
                         .await
                         .map_err(|error| connection_error(error, "SIP/TLS handshake failed"))?,
                 ),
                 Connector::NativeTls(connector) => MaybeTlsStream::NativeTls(
-                    tokio_native_tls::TlsConnector::from(connector)
-                        .connect(host, tcp)
+                    tokio_native_tls::TlsConnector::from(connector.clone())
+                        .connect(server_name, tcp)
                         .await
                         .context("SIP/TLS handshake failed")?,
                 ),
@@ -147,6 +241,23 @@ impl Decoder for TlsStreamCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srv_uses_priority_before_weight_and_preserves_every_port() -> Result<()> {
+        let host = "proxy.example.invalid.".parse::<hickory_resolver::proto::rr::Name>()?;
+        let servers = order_servers(vec![
+            SRV::new(30, 50, 5063, host.clone()),
+            SRV::new(10, 0, 5061, host.clone()),
+            SRV::new(10, 1, 5062, host),
+        ])?;
+        assert_eq!(servers[2].port, 5063);
+        let mut first: Vec<_> = servers[..2].iter().map(|s| s.port).collect();
+        first.sort_unstable();
+        assert_eq!(first, [5061, 5062]);
+        assert!(order_servers(vec![]).is_err());
+        assert!(order_servers(vec![SRV::new(0, 0, 5061, ".".parse()?)]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn frames_keepalives_and_pipelined_sip_with_a_split_binary_body() -> Result<()> {

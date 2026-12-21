@@ -1,0 +1,8 @@
+{
+  "sip": {
+    "address": "sip:{e164}@tel.t-online.de",
+    "registrar": "sip:tel.t-online.de",
+    "auth_user": "anonymous@t-online.de"
+  },
+  "audio_codecs": ["G722", "PCMA"]
+}

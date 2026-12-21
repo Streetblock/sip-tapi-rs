@@ -27,6 +27,7 @@ Die Reihenfolge richtet sich nach dem Nutzen für Cobra und danach, wie viele Fu
 | 4 | Mithören, Aufnahme und Transkription | Hoch. Unabhängige Verbraucher nutzen dieselben Audiokanäle. Zuerst lokale WAV-Ausgabe als Referenz, danach ein Transkriptionsadapter. | Audioabgriff im Kern · Ausgabe als Adapter · mittel |
 | 5 | Sprachaktivität und Barge-in | Hoch für Sprachdialoge. Eingehende Sprache oder DTMF können eine laufende Ansage unterbrechen. | VAD als Adapter · Abbruch im Audiopfad · mittel |
 | 5 | Programmatische Steuerung und MCP | Sinnvoll nach dem IVR. Werkzeug und KI bedienen dieselbe Gesprächs-API. Ein Sprachagent nutzt zusätzlich die Audioports. | Separater Prozess oder Crate · mittel |
+| Geplant | [SMS und SIP-Nachrichten empfangen](#sms-und-sip-nachrichten-empfangen) | Je Rufnummer zeigen, welche Zustellung der Anbieter unterstützt. Zuerst den Empfang mit Testnachrichten prüfen. | SIP-Kern und Anbieteradapter · mittel |
 | Nach Bedarf | Zusätzliche TAPI-Funktionen | TAPI-DTMF, Halten und Transfer einzeln anhand der Cobra-Abnahme bewerten. | Windows-Adapter · klein bis groß je nach Funktion |
 | Offen | Mehrere TAPI-Leitungen und parallele Gespräche | Separat entscheiden, ob Cobra zwischen Leitungen wählen muss und ob mehrere Gespräche gleichzeitig benötigt werden. | Windows-Adapter für Leitungen · Kern und Medien für parallele Gespräche |
 | Nach Bedarf | Impulswahl (IWV) für analoge Altgeräte | Bei Bedarf an einem Wählscheibentelefon umsetzen. Zuerst prüfen, ob der Analogadapter die Wahl bereits in einen SIP-Anruf übersetzt. | Separater Legacy-Adapter · Aufwand hardwareabhängig |
@@ -58,6 +59,16 @@ Das erste IVR spielt eine WAV-Ansage ab, empfängt eine Ziffer und verzweigt anh
 - **Browser und Netze mit gesperrten SIP-Ports.** SIP über WSS nutzt standardmäßig TCP-Port `443`. Port `80` ist der Standard für unverschlüsseltes `ws://`. WSS kann die Signalisierung ermöglichen, wenn ein Netz die SIP-Ports sperrt und WebSockets erlaubt. WebRTC handelt den getrennten SRTP-Audiopfad über ICE aus und nutzt dabei üblicherweise UDP. Für Netze, die auch UDP sperren, TURN über TCP oder TLS als eigenen Medienweg prüfen. Der aktuelle Client akzeptiert STUN und TURN über UDP. [WebSocket-Standard](https://www.rfc-editor.org/rfc/rfc6455.html#section-3) · [WebRTC-Transporte](https://www.rfc-editor.org/rfc/rfc8835.html#section-3.4) · [ICE-Konfiguration](src/media.rs)
 
 Gesprächsdienst, PCM-Schnittstelle, DTMF und die TAPI-Anbindung bleiben für beide Profile gemeinsam. SIP-Transport und Medienanbindung erhalten getrennte Schnittstellen. Pro Konto wird ein erprobtes Profil ausgewählt. Für die Abnahme zuerst einen lokalen SIP/TLS-Loopback mit SRTP prüfen, danach eingehende und ausgehende Gespräche, Audio in beide Richtungen und DTMF mit dem Sipgate-Testkonto. Der bestehende WSS/WebRTC-Loopback prüft das zweite Profil weiter.
+
+## SMS und SIP-Nachrichten empfangen
+
+Der Client unterstützt Sprachanrufe und DTMF. Die Bibliothek `rsipstack` kennt bereits die Methode `MESSAGE`. Der [Client](src/sip.rs) beantwortet sie bislang mit `405 Method Not Allowed`. Eine erfolgreiche SIP-Anmeldung sagt nichts darüber aus, ob der Anbieter SMS an diese Nummer zustellt.
+
+1. **SIP-Nachrichten** nach [RFC 3428](https://www.rfc-editor.org/rfc/rfc3428) als eigenes Ereignis verarbeiten. Zuerst `text/plain` über TLS und WSS außerhalb eines Gesprächs testen. Unbekannte Formate und zu große Nachrichten ablehnen. In der Oberfläche zwischen SIP-Text und einer vom Anbieter als SMS zugestellten Nachricht unterscheiden.
+2. **SMS-Empfang** je Anbieter, Tarif und Rufnummer prüfen. Bei einem dokumentierten SMS-Gateway über SIP dessen Nachrichtenformat testen. Bei Zustellung über eine Anbieter-API einen separaten Adapter verwenden. Für [Sipgate](https://help.sipgate.de/cloud-telefonanlage/sipgate-nutzen/mobilfunk/wie-sende-und-empfange-ich-sms-mit-sipgate) zuerst die Voraussetzungen für Mobilnummer und Ereignisliste prüfen. Die [Push API](https://docs.sipgate.io/docs/push-api) meldet keine SMS.
+3. **Abnahme** mit synthetischen Nachrichten einschließlich Umlauten, Wiederholungen und einem parallelen Anruf. Jede Nachricht genau einmal lokal anzeigen. Absender und Inhalt aus Diagnoseprotokollen heraushalten. SMS erst nach einem Ende-zu-Ende-Test aus dem Mobilfunknetz für die getestete Nummer als verfügbar anzeigen.
+
+Seit dem [1. März 2023](https://service.gigaset.com/de/support/solutions/articles/75000118346-ich-kann-mit-meinem-festnetztelefon-keine-sms-mehr-senden-empfangen) ist der SMS-Dienst im [Telekom-Festnetz](https://www.telekom.de/agb/downloads/56808.pdf#page=7) eingestellt. Das gilt auch für SMS-fähige Telefone. Für eine vorgelesene PIN muss der auslösende Dienst einen eigenen Sprachanruf anbieten. Die Annahme erfolgt [manuell im Empfangsmodus](README.de.md#anschluss-und-eingehende-anrufe-prüfen).
 
 ## Einspielungen Aufnahme und Sprachdialoge
 

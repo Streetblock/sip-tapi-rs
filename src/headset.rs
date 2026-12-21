@@ -14,7 +14,7 @@ const PLAYBACK_PREFILL: usize = 2;
 
 /// Keep this value on the user-session thread while the call is active.
 pub struct Headset {
-    _input: cpal::Stream,
+    _input: Option<cpal::Stream>,
     _output: cpal::Stream,
     microphone: Option<mpsc::Receiver<Vec<i16>>>,
     speaker: mpsc::Sender<Vec<i16>>,
@@ -28,31 +28,43 @@ impl Headset {
 
     /// Start capture and playback with mono PCM at 8 kHz or 16 kHz.
     pub fn open_at(sample_rate: u32) -> Result<Self> {
+        Self::open_streams(sample_rate, true)
+    }
+
+    /// Play mono PCM without querying or opening an input device.
+    pub fn playback_only(sample_rate: u32) -> Result<Self> {
+        Self::open_streams(sample_rate, false)
+    }
+
+    fn open_streams(sample_rate: u32, capture: bool) -> Result<Self> {
         ensure!(
             matches!(sample_rate, DEFAULT_SAMPLE_RATE | 16_000),
             "Nicht unterstützte PCM-Abtastrate: {sample_rate} Hz"
         );
         let host = cpal::default_host();
-        let input = host
-            .default_input_device()
-            .context("Kein Standardmikrofon verfügbar")?;
+        let input = if capture {
+            let device = host
+                .default_input_device()
+                .context("Kein Standardmikrofon verfügbar")?;
+            let info = device
+                .default_input_config()
+                .context("Mikrofonformat konnte nicht gelesen werden")?;
+            Some((device, info))
+        } else {
+            None
+        };
         let output = host
             .default_output_device()
             .context("Kein Standardlautsprecher verfügbar")?;
-        let input_info = input
-            .default_input_config()
-            .context("Mikrofonformat konnte nicht gelesen werden")?;
         let output_info = output
             .default_output_config()
             .context("Lautsprecherformat konnte nicht gelesen werden")?;
-        if input_info.channels() == 0
-            || output_info.channels() == 0
-            || input_info.sample_rate().0 == 0
-            || output_info.sample_rate().0 == 0
-        {
-            bail!("Ungültige Kanalzahl oder Abtastrate des Headsets");
-        }
-        let (mic_tx, microphone) = mpsc::channel(QUEUE_FRAMES);
+        let valid =
+            |info: &cpal::SupportedStreamConfig| info.channels() != 0 && info.sample_rate().0 != 0;
+        ensure!(
+            valid(&output_info) && input.as_ref().is_none_or(|(_, info)| valid(info)),
+            "Ungültige Kanalzahl oder Abtastrate des Headsets"
+        );
         let (speaker, speaker_rx) = mpsc::channel(QUEUE_FRAMES);
         let output = open_output(
             &output,
@@ -61,19 +73,27 @@ impl Headset {
             sample_rate,
             speaker_rx,
         )?;
-        let input = open_input(
-            &input,
-            &input_info.config(),
-            input_info.sample_format(),
-            sample_rate,
-            mic_tx,
-        )?;
+        let (input, microphone) = if let Some((device, info)) = input {
+            let (mic_tx, microphone) = mpsc::channel(QUEUE_FRAMES);
+            let stream = open_input(
+                &device,
+                &info.config(),
+                info.sample_format(),
+                sample_rate,
+                mic_tx,
+            )?;
+            (Some(stream), Some(microphone))
+        } else {
+            (None, None)
+        };
         output.play().context("Lautsprecherstart fehlgeschlagen")?;
-        input.play().context("Mikrofonstart fehlgeschlagen")?;
+        if let Some(stream) = &input {
+            stream.play().context("Mikrofonstart fehlgeschlagen")?;
+        }
         Ok(Self {
             _input: input,
             _output: output,
-            microphone: Some(microphone),
+            microphone,
             speaker,
         })
     }

@@ -89,6 +89,35 @@ Im Sipgate-Pilot unter Windows hinter NAT funktionierte die ausgehende Cobra-Kli
 
 Das Feature begrenzt `tracing` auf INFO und höher. Die verwendete SIP-Bibliothek kann bei DEBUG und TRACE ganze SIP-Nachrichten einschließlich der SDES-Schlüssel ausgeben.
 
+### Anschluss und eingehende Anrufe prüfen
+
+Wähle pro Start einen der drei Modi.
+
+| Modus | Ablauf |
+| --- | --- |
+| `--check-tls` | Prüft TLS-Verbindung und Zertifikat. Der Client sendet keine SIP-Anfrage. |
+| `--register-only` | Meldet die Nummer über TLS oder WSS an und entfernt sofort wieder den eigenen Kontakt. Beide Anfragen müssen mit 200 OK bestätigt werden. Audio wird dabei noch nicht geprüft. |
+| `--receive-only` | Prüft die Standardausgabe und wartet auf die manuelle Annahme eines Anrufs. Mikrofon, ausgehende Wahl und CTI bleiben aus. Funktioniert mit TLS oder WSS. |
+
+Mit `--sip-tls DOMAIN --dns-srv` sucht der Client unter `_sips._tcp.DOMAIN` nach Servern, berücksichtigt Priorität und Gewicht und prüft das Zertifikat gegen die ursprüngliche Domain. Der Port kommt aus dem DNS-Eintrag. Lass daher `--sip-tls-port` weg. Bei einer Anmeldung über die eigene Leitung setzt `--line-auth` ausdrücklich ein leeres Passwort und ignoriert gespeicherte Zugangsdaten. Die beiden Optionen sind unabhängig voneinander nutzbar.
+
+Das [Telekom-Beispiel](config.telekom.example.json) verwendet die [SIP-Einstellungen für reguläre Telekom-IP-Festnetzanschlüsse](https://www.telekom.de/hilfe/internet-telefonie/telefonie/voice-over-ip-sip-client). Nutze das LAN oder WLAN des zugehörigen Anschlusses. Für MagentaZuhause Regio oder SIP-Trunks gelten eigene Zugangsdaten. Unter Ubuntu im Projektordner einmal bauen und dann den gewünschten Schritt einzeln ausführen.
+
+```bash
+cargo build --locked --release --features headset,classic-sip --bin sip-tapi
+bash examples/telekom.sh tls
+bash examples/telekom.sh test
+bash examples/telekom.sh empfang
+```
+
+Der direkte Aufruf für den Empfang lautet unter Linux wie folgt.
+
+```bash
+target/release/sip-tapi --config config.telekom.example.json --sip-tls tel.t-online.de --dns-srv --line-auth --receive-only
+```
+
+Bei `{e164}` in `sip.address` fragt die Konsole vor der Anmeldung nach der eigenen Rufnummer im internationalen Format mit `+`. Die Datei bleibt unverändert. Sobald `SIP registered` erscheint, vom Handy aus anrufen und mit `answer` und Enter abheben. `dtmf 1` sendet bei Bedarf eine einzelne Taste. Mit `hangup` auflegen und mit `quit` abmelden. Der Client zeichnet keine Audiodaten auf.
+
 ## Unter Windows
 
 Baue das Windows-x64-ZIP nach der [Anleitung unten](#build-und-manuelle-einrichtung). Entpacke es vollständig und öffne **Setup.cmd** per Doppelklick im Windows-Konto, das später telefoniert. Die Schnellstartanleitung im Paket zeigt, wo du im Sipgate-Konto die SIP-ID und das SIP-Passwort des VoIP-Geräts findest.
